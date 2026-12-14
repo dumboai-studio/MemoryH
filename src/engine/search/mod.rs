@@ -27,7 +27,6 @@ struct Candidates {
     records: Vec<Record>,
     expansion: distilled::Expansion,
     rollups: HashMap<String, distilled::Rollup>,
-    probe_scores: Option<HashMap<String, f32>>,
 }
 
 struct Ranking {
@@ -85,6 +84,7 @@ pub(super) fn run(
             && asked_k <= probe::SIZE
             && engine.models.main_budget.initial >= probe::SIZE
             && !aggregate_question(question)
+            && read.can_probe()
             && !task.is_finished()
             && let Ok((vectors, _)) = &encoded
         {
@@ -129,8 +129,6 @@ pub(super) fn run(
     let probe = probe.ok().flatten();
     let probe_recall = probe.as_ref().map_or(Duration::ZERO, |p| p.recall);
     let probe_pairs = scoring.pairs;
-    let probe = probe.filter(|p| p.covers(question, &plan, asked_k, engine.models.confidence));
-    let probe_accepted = probe.is_some();
     let inventory_view = plan.inventory_recall_view();
     let variants = &mut plan.variants;
     if plan.intent == QueryIntent::Recommendation {
@@ -169,7 +167,6 @@ pub(super) fn run(
             intent: plan.intent,
             split,
             encode,
-            probe_accepted,
             probe_pairs,
             recall: probe_recall,
             ..Default::default()
@@ -205,40 +202,30 @@ impl Search<'_> {
                 embedding: vectors.get(i).map(Vec::as_slice),
             })
             .collect();
-        let mut probe_scores = None;
-        let (mut pool, mut expansion) = if let Some(p) = probe {
-            let (pool, scores) = p.into_scores();
-            self.profile.direct_pairs = scores.len();
-            self.profile.lookup_pairs_skipped = pool
-                .ids
-                .len()
-                .min(self.engine.models.main_budget.ceiling)
-                .saturating_sub(self.profile.direct_pairs);
-            probe_scores = Some(scores);
-            (pool, distilled::Expansion::default())
-        } else {
-            read.recall(&queries, plan.intent, distilled::Stage::First)?
-        };
+        let (mut pool, mut expansion) = read.recall_with_probe(
+            &queries,
+            plan.intent,
+            distilled::Stage::First,
+            probe.map(|p| (question, p.pool)),
+        )?;
         let rollup_start = Instant::now();
         let rollups = self.rollups(&mut expansion)?;
         self.profile.rollup_time = rollup_start.elapsed();
         let original_count = pool.ids.len();
-        if !self.profile.probe_accepted {
-            let count = self.k.clamp(4, 12);
-            for lane in &pool.lanes {
-                for hit in lane
-                    .vector
-                    .iter()
-                    .take(count)
-                    .chain(lane.keyword.iter().take(count))
-                {
-                    pool.ids.extend(read.neighbors(&hit.id).map(str::to_owned));
-                }
+        let count = self.k.clamp(4, 12);
+        for lane in &pool.lanes {
+            for hit in lane
+                .vector
+                .iter()
+                .take(count)
+                .chain(lane.keyword.iter().take(count))
+            {
+                pool.ids.extend(read.neighbors(&hit.id).map(str::to_owned));
             }
-            pool.ids.sort_unstable();
-            pool.ids.dedup();
-            self.profile.neighbor_candidates = pool.ids.len() - original_count;
         }
+        pool.ids.sort_unstable();
+        pool.ids.dedup();
+        self.profile.neighbor_candidates = pool.ids.len() - original_count;
         pool.ids.extend(expansion.priority.iter().cloned());
         pool.ids.sort_unstable();
         pool.ids.dedup();
@@ -249,7 +236,6 @@ impl Search<'_> {
             records,
             expansion,
             rollups,
-            probe_scores,
         })
     }
 

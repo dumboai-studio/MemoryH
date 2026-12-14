@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::checkpoint;
@@ -26,7 +26,7 @@ pub(crate) struct Index {
     pub(super) heads: super::Heads,
     pub(super) query_heads: Option<super::Heads>,
     pub(super) by_id: super::history::Locations,
-    pub(super) audits: elsa::sync::FrozenMap<String, Box<Vec<Version>>>,
+    pub(super) audits: elsa::sync::FrozenMap<String, Vec<Version>>,
     pub(crate) retrieval: Arc<RetrievalIndex>,
 }
 
@@ -55,6 +55,31 @@ impl Index {
 
     pub(super) fn next_revision(&self) -> Result<u64> {
         self.revision.checked_add(1).ok_or(Error::SequenceExhausted)
+    }
+
+    pub(super) fn check_unchanged(&self, entries: &[Entry<'_>], since: u64) -> Result<()> {
+        if since > self.revision {
+            return Err(Error::Conflict(
+                "write snapshot is ahead of this store".into(),
+            ));
+        }
+        if since < self.revision {
+            for entry in entries {
+                let key = entry.operation.key();
+                let latest = self
+                    .versions
+                    .get(key)
+                    .and_then(|v| v.last())
+                    .map(|v| v.revision)
+                    .or_else(|| self.by_id.last_change(key));
+                if latest.is_some_and(|revision| revision > since) {
+                    return Err(Error::Conflict(format!(
+                        "key {key:?} changed after revision {since}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn head_at(&self, key: &str, revision: u64) -> Option<&str> {
@@ -196,6 +221,7 @@ impl Index {
         map: Option<(&Arc<memmap2::Mmap>, usize)>,
     ) {
         self.audits = Default::default();
+        let mut affected = BTreeSet::new();
         self.mutation_hash = super::format::mutation_hash(self.mutation_hash, payload, &entries);
         for entry in entries {
             let text = prepared.next().and_then(Option::take);
@@ -227,7 +253,7 @@ impl Index {
                     ..
                 } => {
                     if let Some(old) = supersedes {
-                        Arc::make_mut(&mut self.retrieval).remove(old);
+                        Arc::make_mut(&mut self.retrieval).remove_in(old, &mut affected);
                     }
                     if entry.indexed {
                         let index_key = crate::metadata::index_key(key, meta.as_deref());
@@ -264,11 +290,14 @@ impl Index {
                         index.insert_prepared_compact(
                             id,
                             &index_key,
-                            body,
-                            embedding,
-                            compact_dim,
-                            original,
+                            retrieval::PreparedVector {
+                                embedding,
+                                compact_dim,
+                                original,
+                                legacy_context: entry.legacy_context,
+                            },
                             prepared,
+                            &mut affected,
                         );
                         index.set_facets(id, key, source, meta.as_deref());
                     }
@@ -286,7 +315,7 @@ impl Index {
                     Some(id.to_owned())
                 }
                 Operation::Retract { expected_id, .. } => {
-                    Arc::make_mut(&mut self.retrieval).remove(expected_id);
+                    Arc::make_mut(&mut self.retrieval).remove_in(expected_id, &mut affected);
                     None
                 }
             };
@@ -324,6 +353,9 @@ impl Index {
                 .entry(key.to_owned())
                 .or_default()
                 .push(Version { revision, id });
+        }
+        if !affected.is_empty() {
+            Arc::make_mut(&mut self.retrieval).finish_context(affected);
         }
         let mut history = crc32fast::Hasher::new_with_initial(self.history_hash);
         history.update(payload);

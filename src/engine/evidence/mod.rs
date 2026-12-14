@@ -34,6 +34,20 @@ pub fn session_date(source: &str) -> Option<Date> {
     Date::from_calendar_date(year, month.try_into().ok()?, day).ok()
 }
 
+/// Query cutoffs accept a complete calendar date. A time must be supplied
+/// separately in as_of_ms, never discarded as part of a source description.
+pub fn parse_question_date(value: &str) -> Option<Date> {
+    if value.len() != 10
+        || !value.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    session_date(value)
+}
+
 fn midnight_ms(day: Date) -> i64 {
     day.midnight().assume_utc().unix_timestamp() * 1000
 }

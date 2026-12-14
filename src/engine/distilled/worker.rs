@@ -16,26 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PREFIX: &str = "__derived__/";
 const INVENTORY_PREFIX: &str = "__derived__/inventory/";
 const PROGRESS: &str = "__derived__/cursor";
 const TARGET: &str = "__derived__/target";
 const STRIDE: u64 = 20;
 const OVERLAP: u64 = 4;
 pub(super) const MAX_SUMMARIES: usize = 8;
-
-pub(in crate::engine) fn validate_originals(batch: &[Mutation]) -> Result<()> {
-    for mutation in batch {
-        let key = match mutation {
-            Mutation::Put(m) | Mutation::Replace { memory: m, .. } => &m.key,
-            Mutation::Retract { key, .. } => key,
-        };
-        if key.starts_with(PREFIX) {
-            return Err(Error::Conflict(format!("reserved derived-view key {key}")));
-        }
-    }
-    Ok(())
-}
 
 fn encode<T: Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|e| Error::Corrupt(e.to_string()))
@@ -260,6 +246,8 @@ struct Pass {
     inventory: bool,
     #[serde(default)]
     canonical_turns: bool,
+    #[serde(default)]
+    independent_plain_keys: bool,
 }
 impl Pass {
     fn covers(&self, window: &Window, revision: u64) -> bool {
@@ -302,14 +290,19 @@ impl State {
             .map(|r| decode::<Pass>(&r.memory.source))
             .transpose()?;
         let layout = source.pin_layout();
-        let (_, _, journal) = source.journal_snapshot()?;
+        let (raw, _, journal) = source.journal_snapshot()?;
         // Check the unfinished batch's WAL lineage as well as the published cursor.
         let mut valid = true;
         let mut refresh = Vec::new();
         for (key, pass) in [(PROGRESS, progress.as_mut()), (TARGET, resume.as_mut())] {
             let Some(pass) = pass else { continue };
             let previous = pass.cursor;
-            if !pass.canonical_turns || !pass.cursor.rebase(dir, &journal)? {
+            // Legacy summaries may have grouped independent ":N" or "_cN"
+            // records. Invalidate those stores once, leaving others resumable.
+            if !pass.canonical_turns
+                || (raw.has_legacy_context && !pass.independent_plain_keys)
+                || !pass.cursor.rebase(dir, &journal)?
+            {
                 valid = false;
                 break;
             }
@@ -330,7 +323,7 @@ impl State {
                 |op| matches!(op, Mutation::Retract{key,..} if key == TARGET || key == PROGRESS),
             );
             for chunk in stale.chunks(128) {
-                db.apply(chunk)?;
+                db.apply_derived(chunk, None)?;
             }
             progress = None;
             resume = None;
@@ -361,6 +354,7 @@ impl State {
         let mut snapshot = Snapshot {
             tokenizer: tokenizer.cloned(),
             through_revision: cursor.revision(),
+            index: db.index.retrieval.clone(),
             ..Default::default()
         };
         for batch in keys.chunks(128) {
@@ -413,10 +407,9 @@ impl State {
                         .map(|(_, id)| days[id])
                         .collect();
                 }
-                snapshot.insert(summary);
+                snapshot.insert_sourced(summary, &raw)?;
             }
         }
-        snapshot.index = db.index.retrieval.clone();
         Ok(Self {
             resume,
             db,
@@ -429,6 +422,7 @@ impl State {
         &mut self,
         batch: Vec<Extracted>,
         source: &SharedStore,
+        raw: &crate::RetrievalIndex,
         embeddings: &[Vec<f32>],
         end: RevisionCursor,
     ) -> Result<()> {
@@ -545,6 +539,7 @@ impl State {
             after: Some(after),
             inventory: true,
             canonical_turns: true,
+            independent_plain_keys: true,
         };
         changes.push(upsert(
             &mut self.db,
@@ -566,14 +561,19 @@ impl State {
         for id in removed {
             self.snapshot.remove(&id);
         }
-        for (key, meta) in added {
-            self.snapshot.insert(Summary {
-                row_bound: None,
-                record: self.db.get(&key)?.unwrap(),
-                meta,
-            });
-        }
+        // Retired masks use the old row numbers. New masks must be built
+        // against the same index that will be published with these cards.
         self.snapshot.index = self.db.index.retrieval.clone();
+        for (key, meta) in added {
+            self.snapshot.insert_sourced(
+                Summary {
+                    row_bound: None,
+                    record: self.db.get(&key)?.unwrap(),
+                    meta,
+                },
+                raw,
+            )?;
+        }
         Ok(())
     }
 
@@ -652,7 +652,7 @@ impl State {
             }) else {
                 return Ok(());
             };
-            self.replace(batch, worker.source, &vectors, end)?;
+            self.replace(batch, worker.source, &raw, &vectors, end)?;
             *worker.published.write().unwrap() = self.snapshot.clone();
         }
         let version = self.db.revision() + 1;
@@ -665,6 +665,7 @@ impl State {
                 after: None,
                 inventory: true,
                 canonical_turns: true,
+                independent_plain_keys: true,
             })?,
             String::new(),
         )?;
@@ -1036,6 +1037,98 @@ mod tests {
     }
 
     #[test]
+    fn mixed_source_exclusions_survive_sealing_reopen_and_card_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            Store::open(
+                dir.path(),
+                Options {
+                    segment_bytes: 64,
+                    ..Default::default()
+                },
+            )
+            .map(Store::into_shared)
+        };
+        let source = open()?;
+        let put = |n, tags: &[&str]| {
+            Mutation::Put(
+                Memory {
+                    key: format!("D1:{n}"),
+                    id: format!("id{n}"),
+                    body: "coffee".into(),
+                    ..Default::default()
+                }
+                .with_metadata(crate::MemoryMeta {
+                    tags: tags.iter().map(|t| t.to_string()).collect(),
+                    ..Default::default()
+                }),
+            )
+        };
+        source.apply(&[put(0, &["public", "preference"]), put(1, &["public"])])?;
+        source.apply(&[put(2, &["public"])])?;
+        let open_side = |source: &SharedStore| {
+            State::open(dir.path(), source, crate::engine::MODEL_MARKER, 1024, None)
+        };
+        let replace = |state: &mut State, source: &SharedStore, first| -> Result<()> {
+            let end = source.journal_end()?;
+            let meta = DistilledMeta {
+                entities: vec![],
+                domain: super::super::FacetDomain::Diet,
+                kind: super::super::DistilledKind::Episodic,
+                event_date: None,
+                valid_window: None,
+                topics: vec![],
+                source_days: vec![None; 2],
+                source_ids: [first, 1]
+                    .map(|n| (format!("D1:{n}"), format!("id{n}")))
+                    .into(),
+                through_revision: end.revision(),
+            };
+            let raw = source.retrieval_snapshot()?;
+            state.replace(
+                vec![Extracted {
+                    window: Window::of("D1:0").0,
+                    atoms: WindowAtoms::new(),
+                    items: vec![("coffee beans".into(), meta)],
+                }],
+                source,
+                &raw,
+                &[vec![1.; crate::engine::encoder::DIMENSION]],
+                end,
+            )
+        };
+        let check = |snapshot: &Snapshot, mixed: bool| {
+            let id = snapshot.entries.keys().next().unwrap();
+            let public = crate::MemoryFilter {
+                tags: vec!["public".into()],
+                ..Default::default()
+            };
+            let mut view = snapshot.clone();
+            view.exclude_tag("preference");
+            assert_eq!(view.index.matches_filter(id, &public), !mixed);
+            assert!(snapshot.index.matches_filter(id, &public));
+            if !mixed {
+                assert!(Arc::ptr_eq(&view.index, &snapshot.index));
+            }
+        };
+        let mut state = open_side(&source)?;
+        replace(&mut state, &source, 0)?;
+        check(&state.snapshot, true);
+        drop(state);
+        drop(source);
+        let source = open()?;
+        let mut state = open_side(&source)?;
+        check(&state.snapshot, true);
+        let pinned = state.snapshot.clone();
+        replace(&mut state, &source, 2)?;
+        check(&state.snapshot, false);
+        check(&pinned, true);
+        drop(state);
+        check(&open_side(&source)?.snapshot, false);
+        Ok(())
+    }
+
+    #[test]
     fn interrupted_generation_reopens_with_vectors_and_rejects_a_different_wal() {
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
@@ -1064,7 +1157,7 @@ mod tests {
             String::new(),
         )
         .unwrap();
-        state.db.apply(&[target]).unwrap();
+        state.db.apply_derived(&[target], None).unwrap();
         let meta = DistilledMeta {
             entities: vec![],
             domain: crate::engine::FacetDomain::Other,
@@ -1093,6 +1186,7 @@ mod tests {
                     },
                 ],
                 &source,
+                &source.retrieval_snapshot().unwrap(),
                 &[vector],
                 end,
             )
@@ -1159,6 +1253,40 @@ mod tests {
     }
 
     #[test]
+    fn old_grouped_summaries_only_need_rebuilding_for_affected_stores() -> Result<()> {
+        for (legacy, upgraded) in [(true, false), (true, true), (false, false)] {
+            let dir = tempfile::tempdir()?;
+            let mut store = Store::open(dir.path(), Options::default())?;
+            let mut frame = crate::storage::format::scoped_vector_frame(":2", legacy)?;
+            store.append_batch(&mut frame, true)?;
+            let source = store.into_shared();
+            let open = || State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None);
+            let mut state = open()?;
+            let progress = Pass {
+                cursor: source.journal_end()?,
+                after: None,
+                inventory: true,
+                canonical_turns: true,
+                independent_plain_keys: upgraded,
+            };
+            let saved = upsert(
+                &mut state.db,
+                PROGRESS,
+                1,
+                encode(&progress)?,
+                String::new(),
+            )?;
+            state.db.apply_derived(&[saved], None)?;
+            drop(state);
+            let mut reopened = open()?;
+            let rebuild = legacy && !upgraded;
+            assert_eq!(reopened.cursor.revision(), u64::from(!rebuild));
+            assert_eq!(reopened.db.get(PROGRESS)?.is_none(), rebuild);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn opening_upgrades_both_legacy_cursors_before_a_compaction() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = Store::open(dir.path(), Options::default())?.into_shared();
@@ -1181,6 +1309,7 @@ mod tests {
                 after: (key == TARGET).then(|| Window::of(&id).0),
                 inventory: true,
                 canonical_turns: true,
+                independent_plain_keys: false,
             })
             .unwrap();
             old.as_object_mut()

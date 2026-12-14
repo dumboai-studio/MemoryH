@@ -4,11 +4,11 @@ mod rollup;
 mod worker;
 pub use rollup::FacetDomain;
 pub(super) use rollup::{Rollup, merge_winning_pages};
-pub(super) use worker::{Activity, Distiller, Foreground, validate_originals};
+pub(super) use worker::{Activity, Distiller, Foreground};
 
 use super::{QueryContext, QueryIntent, fusion_order, session_date};
 use crate::retrieval::{
-    RetrievalIndex,
+    RecomputeBatch, RetrievalIndex,
     scann::{ScannBase, ScannLibrary},
 };
 use crate::{Query, Record, Result, SharedStore};
@@ -334,6 +334,9 @@ pub(super) struct Snapshot {
     index: Arc<RetrievalIndex>,
     base: Arc<ScannBase>,
     entries: im::HashMap<String, Arc<Summary>>,
+    // The persisted tags are the intersection (positive predicates). When
+    // excluding a tag, a single matching citation is sufficient.
+    source_exclusions: crate::retrieval::SourceExclusions,
     latest_sources: im::OrdSet<(i64, String)>,
     calendar: Calendar,
     by_domain: im::HashMap<FacetDomain, im::OrdSet<String>>,
@@ -379,7 +382,12 @@ impl Calendar {
             right /= 2;
         }
     }
-    fn supplement(&self, date: super::Date, ids: &mut Vec<String>, visible: impl Fn(&str) -> bool) {
+    fn supplement(
+        &self,
+        date: super::Date,
+        ids: &mut Vec<String>,
+        mut visible: impl FnMut(&str) -> bool,
+    ) {
         let limit = ids.len() + 4;
         let mut node = Self::leaf(date);
         while node > 0 {
@@ -408,9 +416,23 @@ pub(super) enum Stage {
 struct SideRecall {
     top: Vec<String>,
     aspects: Vec<Vec<String>>,
+    // Keep repair notifications and any still-live originals from stale
+    // cards, without reserving any of the summary positions for them.
+    fallback: Vec<String>,
 }
 
 impl Snapshot {
+    fn insert_sourced(&mut self, summary: Summary, raw: &RetrievalIndex) -> Result<()> {
+        self.source_exclusions.insert(
+            &self.index,
+            &summary.record.memory.id,
+            raw,
+            &summary.meta.source_ids,
+        )?;
+        self.insert(summary);
+        Ok(())
+    }
+
     fn insert(&mut self, mut summary: Summary) {
         if let Some(tok) = &self.tokenizer {
             summary.row_bound = tok.row_bound(&summary.record.memory.body);
@@ -430,6 +452,7 @@ impl Snapshot {
 
     fn remove(&mut self, id: &str) {
         if let Some(s) = self.entries.remove(id) {
+            self.source_exclusions.remove(&self.index, id);
             if let Some(ms) = s.latest_source_ms() {
                 self.latest_sources.remove(&(ms, id.to_owned()));
             }
@@ -440,6 +463,10 @@ impl Snapshot {
             }
             self.index_facets(&s, false);
         }
+    }
+
+    pub(super) fn exclude_tag(&mut self, tag: &str) {
+        self.source_exclusions.exclude(&mut self.index, tag);
     }
 
     /// Mask future summaries once on this query's private snapshot, before
@@ -478,21 +505,40 @@ impl Snapshot {
         intent: QueryIntent,
         context: &QueryContext,
         stage: Stage,
+        current: impl Fn(&Summary) -> bool,
     ) -> Result<SideRecall> {
         if self.entries.is_empty() {
             return Ok(SideRecall::default());
         }
-        let pool = self
-            .index
-            .candidates_filtered(q, library, &self.base, &context.filter)?;
+        let quota = match stage {
+            Stage::First => 16,
+            Stage::FollowUp => 8,
+        };
+        let date = context.cutoff_date().map(|d| d.to_string());
+        let mut fallback = Vec::new();
+        let mut eligible = |id: &str| {
+            let Some(card) = self.entries.get(id) else {
+                return false;
+            };
+            if card.meta.valid_on(date.as_deref()) && current(card) {
+                return true;
+            }
+            if fallback.len() < quota && !fallback.iter().any(|old| old == id) {
+                fallback.push(id.to_owned());
+            }
+            false
+        };
+        let pool = self.index.candidates_matching(
+            q,
+            library,
+            &self.base,
+            &context.filter,
+            &mut eligible,
+        )?;
         let mut ids: Vec<_> = fusion_order(&pool.ids, &pool.lanes)
             .into_iter()
             .map(|i| pool.ids[i].clone())
-            .filter(|id| self.entries.contains_key(id))
-            .take(match stage {
-                Stage::First => 16,
-                Stage::FollowUp => 8,
-            })
+            .take(quota)
             .collect();
         let question = q[0].text.to_lowercase();
         if stage == Stage::First
@@ -523,7 +569,7 @@ impl Snapshot {
             })
         {
             self.calendar.supplement(date, &mut ids, |id| {
-                self.index.matches_filter(id, &context.filter)
+                self.index.matches_filter(id, &context.filter) && eligible(id)
             });
         }
         let aspects = pool
@@ -547,7 +593,11 @@ impl Snapshot {
                     .collect()
             })
             .collect();
-        Ok(SideRecall { top: ids, aspects })
+        Ok(SideRecall {
+            top: ids,
+            aspects,
+            fallback,
+        })
     }
 
     fn expand(
@@ -639,7 +689,9 @@ pub(super) struct RecomputeKey {
 
 pub(super) type RecomputeCache = std::sync::Mutex<lru::LruCache<RecomputeKey, Arc<Vec<f32>>>>;
 
+#[derive(Clone, Copy)]
 pub(super) struct Recomputer<'a> {
+    pub context_vectors: &'a super::context_vectors::ContextVectors,
     pub encoder: &'a super::DenseEncoder,
     pub options: super::RecomputeOptions,
     pub cache: Option<&'a RecomputeCache>,
@@ -651,8 +703,36 @@ impl Recomputer<'_> {
         raw: &RetrievalIndex,
         source: &SharedStore,
         ids: &[&str],
+        batch: RecomputeBatch,
     ) -> Result<HashMap<String, Arc<Vec<f32>>>> {
         let mut found = HashMap::with_capacity(ids.len());
+        let mut local = Vec::new();
+        let ids =
+            if matches!(batch, RecomputeBatch::VisibleContext { .. }) && !raw.changes.is_empty() {
+                let mut natural = Vec::new();
+                for &id in ids {
+                    if let Some(n) = raw
+                        .document_number(id)
+                        .filter(|n| raw.changes.contains_key(n))
+                    {
+                        natural.push(n);
+                    } else {
+                        local.push(id);
+                    }
+                }
+                self.context_vectors
+                    .fill(source, raw, self.encoder, &natural)?;
+                for n in natural {
+                    let v = raw.changes[&n].vector.get().expect("resolved live input");
+                    found.insert(raw.changed_id(n).to_owned(), v.clone());
+                }
+                if local.is_empty() {
+                    return Ok(found);
+                }
+                local.as_slice()
+            } else {
+                ids
+            };
         let mut missing = Vec::new();
         let mut keys = Vec::new();
         if let Some(cache) = self.cache {
@@ -684,43 +764,29 @@ impl Recomputer<'_> {
             return Ok(found);
         }
         let records = source.recalled_records(&missing)?;
-        let mut unique_texts: Vec<String> = Vec::with_capacity(records.len());
-        let mut by_text: HashMap<String, usize> = HashMap::with_capacity(records.len());
-        let mut positions = Vec::with_capacity(records.len());
-        for r in &records {
-            let text = raw
-                .context
-                .sessions
-                .format_envelope(&r.memory, |body| self.encoder.index_body(body))?
-                .into_owned();
-            let pos = match by_text.get(&text) {
-                Some(&i) => i,
-                None => {
-                    let i = unique_texts.len();
-                    by_text.insert(text.clone(), i);
-                    unique_texts.push(text);
-                    i
-                }
-            };
-            positions.push(pos);
-        }
-        let text_refs: Vec<&str> = unique_texts.iter().map(String::as_str).collect();
-        let embedded = self.encoder.embed(&text_refs)?;
-        let normalized: Vec<Arc<Vec<f32>>> = embedded
-            .into_iter()
-            .map(|v| {
-                Arc::new(
-                    crate::retrieval::normalize(v.into_iter())
-                        .expect("encoder produced nonzero vector"),
-                )
+        let texts = records
+            .iter()
+            .map(|record| {
+                raw.context
+                    .sessions
+                    .format_envelope(&record.memory, |body| self.encoder.index_body(body))
             })
-            .collect();
-        for (r, pos) in records.iter().zip(positions) {
-            found.insert(r.memory.id.clone(), Arc::clone(&normalized[pos]));
+            .collect::<Result<Vec<_>>>()?;
+        let vectors = crate::inference::normalized_inputs(texts.into_iter(), |inputs| {
+            self.encoder.embed(inputs)
+        })?;
+        for (r, vector) in records.iter().zip(vectors) {
+            found.insert(r.memory.id.clone(), vector);
         }
         if let Some(cache) = self.cache {
             let mut guard = cache.lock().unwrap();
+            // A scan larger than the entire cache would evict all warm
+            // boundary vectors and then miss on every subsequent pass.
+            let streaming = matches!(batch, RecomputeBatch::VisibleContext { total } if total > guard.cap().get());
             for key in keys {
+                if streaming && guard.len() == guard.cap().get() {
+                    break;
+                }
                 if let Some(vector) = found.get(&key.id) {
                     guard.put(key, Arc::clone(vector));
                 }
@@ -730,6 +796,7 @@ impl Recomputer<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ReadSnapshot<'a> {
     pub distiller: Option<&'a Distiller>,
     pub raw: &'a RetrievalIndex,
@@ -741,6 +808,7 @@ pub(super) struct ReadSnapshot<'a> {
     pub source_heads: &'a crate::storage::Heads,
     pub revision: u64,
     pub context: &'a QueryContext,
+    pub exclude_tag: Option<&'a str>,
     pub recomputer: Option<Recomputer<'a>>,
 }
 
@@ -752,6 +820,25 @@ pub(super) struct AsOf<'a> {
 }
 
 impl ReadSnapshot<'_> {
+    /// Hops run in sequence against one pinned snapshot. Subtract the
+    /// accumulated optional work only; scoped vectors are always mandatory.
+    pub(super) fn after_refinements(&self, spent: usize) -> Self {
+        let mut next = *self;
+        if let Some(r) = &mut next.recomputer {
+            r.options.max_recompute = r.options.max_recompute.saturating_sub(spent);
+        }
+        next
+    }
+
+    pub(super) fn can_probe(&self) -> bool {
+        self.raw.can_probe(
+            self.base,
+            self.library.options,
+            &self.context.filter,
+            self.recomputer.map_or(0, |r| r.options.max_recompute),
+        )
+    }
+
     pub(super) fn as_of(&self) -> AsOf<'_> {
         AsOf {
             raw: self.raw,
@@ -765,15 +852,16 @@ impl ReadSnapshot<'_> {
         match &self.recomputer {
             Some(recomputer) => self.raw.candidates_with_recompute(
                 queries,
-                self.library,
+                self.library.options,
                 self.base,
                 &self.context.filter,
                 recomputer.options,
-                |ids| recomputer.resolve(self.raw, self.source, ids),
+                |ids, batch| recomputer.resolve(self.raw, self.source, ids, batch),
             ),
-            None => self
-                .raw
-                .candidates_filtered(queries, self.library, self.base, &self.context.filter),
+            None => {
+                self.raw
+                    .candidates_filtered(queries, self.library, self.base, &self.context.filter)
+            }
         }
     }
 
@@ -783,17 +871,54 @@ impl ReadSnapshot<'_> {
         intent: QueryIntent,
         stage: Stage,
     ) -> Result<(crate::retrieval::RecallPool, Expansion)> {
+        self.recall_with_probe(queries, intent, stage, None)
+    }
+
+    pub(super) fn recall_with_probe(
+        &self,
+        queries: &[Query<'_>],
+        intent: QueryIntent,
+        stage: Stage,
+        probe: Option<(&str, crate::retrieval::RecallPool)>,
+    ) -> Result<(crate::retrieval::RecallPool, Expansion)> {
+        let raw_recall = || {
+            if let Some((question, mut pool)) = probe {
+                if let [whole] = queries {
+                    // The planner can add new terms even to a single lookup.
+                    // Sidecar and neighbour expansion always use the full plan.
+                    self.raw.update_probe_keywords(
+                        &mut pool,
+                        question,
+                        whole.text,
+                        &self.context.filter,
+                        self.library.options.keyword_limit,
+                    )?;
+                    return Ok(pool);
+                }
+                let mut planned = self.recall_raw(queries)?;
+                planned.vector_time += pool.vector_time;
+                Ok(planned)
+            } else {
+                self.recall_raw(queries)
+            }
+        };
         if self.side.entries.is_empty() {
-            return Ok((self.recall_raw(queries)?, Expansion::default()));
+            return Ok((raw_recall()?, Expansion::default()));
         }
-        let (raw, side) = rayon::join(
-            || self.recall_raw(queries),
-            || {
-                self.side
-                    .recall(queries, self.library, intent, self.context, stage)
-            },
-        );
-        let side = side?;
+        let (raw, side) = rayon::join(raw_recall, || {
+            self.side
+                .recall(queries, self.library, intent, self.context, stage, |card| {
+                    card.meta.through_revision <= self.revision
+                        && !self.raw.contains_id(&card.record.memory.id)
+                        && card
+                            .meta
+                            .source_ids
+                            .iter()
+                            .all(|(key, id)| self.source_heads.get(key) == Some(id))
+                })
+        });
+        let mut side = side?;
+        side.top.extend(side.fallback);
         let mut expansion = self.side.expand(
             &side.top,
             self.raw,
@@ -865,12 +990,29 @@ impl ReadSnapshot<'_> {
         Ok(records)
     }
 
+    pub(super) fn visible(&self, record: &Record) -> bool {
+        self.context.visible(record)
+            && !self.exclude_tag.is_some_and(|tag| {
+                record
+                    .memory
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.tags.iter().any(|t| t == tag))
+            })
+    }
+
+    /// Cold neighbors may come from the key directory rather than the
+    /// ranked postings. Apply the same visibility rules before delivery.
+    pub(super) fn originals(&self, ids: &[String]) -> Result<Vec<Record>> {
+        let mut records = self.source.recalled_records(ids)?;
+        records.retain(|r| self.visible(r));
+        Ok(records)
+    }
+
     /// Resolve immutable IDs at the pinned snapshot and exclude future sessions from every lane.
     pub fn records(&self, ids: &[String], expansion: &Expansion) -> Result<Vec<Record>> {
         if expansion.summaries.is_empty() {
-            let mut raw = self.source.recalled_records(ids)?;
-            raw.retain(|r| self.context.visible(r));
-            return Ok(raw);
+            return self.originals(ids);
         }
         let raw: Vec<_> = ids
             .iter()
@@ -884,7 +1026,7 @@ impl ReadSnapshot<'_> {
                 if let Some(s) = expansion.summaries.get(id) {
                     return Some(s.clone());
                 }
-                originals.next().filter(|r| self.context.visible(r))
+                originals.next().filter(|r| self.visible(r))
             })
             .collect())
     }

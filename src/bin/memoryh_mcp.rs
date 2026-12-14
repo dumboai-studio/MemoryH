@@ -1,9 +1,18 @@
-//! Model Context Protocol (MCP) stdio server for MemoryH.
+//! Model Context Protocol (MCP) stdio and Streamable HTTP server for MemoryH.
 //!
-//! Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout (diagnostics go to
+//! Uses stdio unless --http selects a shared loopback listener (diagnostics go to
 //! stderr only). Runs out of the box in zero-model `Store` mode (`--features mcp`),
 //! and optionally boots full `MemoryEngine` mode when compiled with
 //! `--features mcp,engine` and model paths are supplied.
+
+#[path = "memoryh_mcp/agent.rs"]
+mod agent;
+#[path = "memoryh_mcp/http.rs"]
+mod http;
+#[path = "memoryh_mcp/protocol.rs"]
+mod protocol;
+#[path = "memoryh_mcp/retry.rs"]
+mod retry;
 
 use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -12,19 +21,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use memoryh::{
-    CompactionStats, Memory, MemoryFilter, MemoryMeta, Mutation, Options, Query, Record,
-    SearchMethod, SearchOptions, SharedStore, Store, VectorStorage, Version,
+    CompactionOptions, CompactionStats, Memory, MemoryFilter, MemoryMeta, Mutation, Options, Query,
+    Record, SearchMethod, SearchOptions, SharedStore, Store, VectorStorage, Version,
 };
 use serde_json::{Map, Value, json};
 
 const SERVER_NAME: &str = "memoryh-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
-const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const DEFAULT_PROTOCOL: &str = "2025-03-26";
-
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct Config {
+    http: Option<http::Config>,
     dir: PathBuf,
     options: Options,
     default_namespace: Option<String>,
@@ -38,25 +45,41 @@ struct Config {
     threads: usize,
 }
 
+fn parse_namespace_env(value: Result<String, env::VarError>) -> Result<Option<String>, String> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Ok(ns) if !ns.is_empty() => Ok(Some(ns)),
+        Ok(_) => Err("MEMORYH_NAMESPACE must be non-empty".into()),
+        Err(env::VarError::NotUnicode(_)) => Err("MEMORYH_NAMESPACE must be valid UTF-8".into()),
+    }
+}
+
+fn parse_vector_storage_env(
+    value: Result<String, env::VarError>,
+) -> Result<Option<VectorStorage>, String> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Ok(mode) => parse_vector_storage(&mode).map(Some),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("MEMORYH_VECTOR_STORAGE must be valid UTF-8".into())
+        }
+    }
+}
+
 impl Config {
     fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Self>, String> {
-        let mut dir = env::var_os("MEMORYH_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("memoryh-data"));
+        let mut http_addr = None;
+        let mut dir = None;
         let mut options = Options::default();
-        if let Ok(mode) = env::var("MEMORYH_VECTOR_STORAGE") {
-            options.vector_storage = parse_vector_storage(&mode)?;
-        }
-        let mut default_namespace = env::var("MEMORYH_NAMESPACE")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let mut vector_storage = None;
+        let mut default_namespace = None;
 
         #[cfg(feature = "engine")]
-        let mut encoder_dir = env::var_os("MEMORYH_ENCODER_DIR").map(PathBuf::from);
+        let mut encoder_dir = None;
         #[cfg(feature = "engine")]
-        let mut reranker_dir = env::var_os("MEMORYH_RERANKER_DIR").map(PathBuf::from);
+        let mut reranker_dir = None;
         #[cfg(feature = "engine")]
-        let mut ort_lib = env::var_os("ONNX_RUNTIME_LIB").map(PathBuf::from);
+        let mut ort_lib = None;
         #[cfg(feature = "engine")]
         let mut threads: usize = 4;
 
@@ -71,11 +94,14 @@ impl Config {
                     eprintln!("{SERVER_NAME} {SERVER_VERSION}");
                     return Ok(None);
                 }
+                "--http" => {
+                    http_addr = Some(next_value(&mut iter, "--http")?);
+                }
                 "--dir" => {
-                    dir = PathBuf::from(next_value(&mut iter, "--dir")?);
+                    dir = Some(PathBuf::from(next_value(&mut iter, "--dir")?));
                 }
                 "--compact-vectors" => {
-                    options.vector_storage = VectorStorage::CompactSq8;
+                    vector_storage = Some(VectorStorage::CompactSq8);
                 }
                 "--segment-mb" => {
                     let mb: u64 = next_value(&mut iter, "--segment-mb")?
@@ -84,13 +110,17 @@ impl Config {
                     if mb == 0 {
                         return Err("--segment-mb must be positive".into());
                     }
-                    options.segment_bytes = mb * 1024 * 1024;
+                    options.segment_bytes = mb
+                        .checked_mul(1024 * 1024)
+                        .ok_or("--segment-mb is too large")?;
                 }
                 "--cache-mb" => {
                     let mb: usize = next_value(&mut iter, "--cache-mb")?
                         .parse()
                         .map_err(|_| "--cache-mb must be a non-negative integer".to_owned())?;
-                    options.cache_bytes = mb * 1024 * 1024;
+                    options.cache_bytes = mb
+                        .checked_mul(1024 * 1024)
+                        .ok_or("--cache-mb is too large")?;
                 }
                 "--namespace" => {
                     let ns = next_value(&mut iter, "--namespace")?;
@@ -126,7 +156,70 @@ impl Config {
             }
         }
 
+        let http = http_addr.as_deref().map(http::Config::new).transpose()?;
+        let dir = match dir {
+            Some(path) => {
+                if path.as_os_str().is_empty() {
+                    return Err("--dir must not be empty".into());
+                }
+                path
+            }
+            None => match env::var_os("MEMORYH_DIR") {
+                Some(val) if val.is_empty() => return Err("MEMORYH_DIR must not be empty".into()),
+                Some(val) => PathBuf::from(val),
+                None => PathBuf::from("memoryh-data"),
+            },
+        };
+        if let Some(mode) = match vector_storage {
+            Some(mode) => Some(mode),
+            None => parse_vector_storage_env(env::var("MEMORYH_VECTOR_STORAGE"))?,
+        } {
+            options.vector_storage = mode;
+        }
+        let default_namespace = match default_namespace {
+            Some(ns) => Some(ns),
+            None => parse_namespace_env(env::var("MEMORYH_NAMESPACE"))?,
+        };
+
+        #[cfg(feature = "engine")]
+        let encoder_dir =
+            encoder_dir.or_else(|| env::var_os("MEMORYH_ENCODER_DIR").map(PathBuf::from));
+        #[cfg(feature = "engine")]
+        let reranker_dir =
+            reranker_dir.or_else(|| env::var_os("MEMORYH_RERANKER_DIR").map(PathBuf::from));
+        #[cfg(feature = "engine")]
+        let ort_lib = match ort_lib {
+            Some(path) => {
+                if path.as_os_str().is_empty() {
+                    return Err("--ort-lib must not be empty".into());
+                }
+                Some(path)
+            }
+            None => match env::var_os("ONNX_RUNTIME_LIB") {
+                Some(val) if val.is_empty() => {
+                    return Err("ONNX_RUNTIME_LIB must not be empty".into());
+                }
+                Some(val) => Some(PathBuf::from(val)),
+                None => None,
+            },
+        };
+
+        #[cfg(feature = "engine")]
+        match (&encoder_dir, &reranker_dir) {
+            (None, None) => {}
+            (Some(enc), Some(rank))
+                if !enc.as_os_str().is_empty() && !rank.as_os_str().is_empty() => {}
+            _ => return Err("Engine mode requires both --encoder-dir and --reranker-dir".into()),
+        }
+        #[cfg(not(feature = "engine"))]
+        if env::var_os("MEMORYH_ENCODER_DIR").is_some()
+            || env::var_os("MEMORYH_RERANKER_DIR").is_some()
+        {
+            return Err("model paths require a binary built with --features mcp,engine".into());
+        }
+
         Ok(Some(Self {
+            http,
             dir,
             options,
             default_namespace,
@@ -158,12 +251,15 @@ fn parse_vector_storage(raw: &str) -> Result<VectorStorage, String> {
 fn print_help() {
     eprintln!(
         "\
-{SERVER_NAME} {SERVER_VERSION} — Model Context Protocol (MCP) stdio server for MemoryH
+{SERVER_NAME} {SERVER_VERSION} — Model Context Protocol (MCP) stdio and Streamable HTTP server for MemoryH
 
 Usage:
   {SERVER_NAME} [OPTIONS]
 
 Options:
+  --http <IP:PORT>       Serve shared Streamable HTTP at /mcp on loopback only
+                         (e.g. 127.0.0.1:8787). Default transport is stdio.
+                         Set MEMORYH_MCP_TOKEN to require a bearer token.
   --dir <PATH>           MemoryH directory (env: MEMORYH_DIR, default: ./memoryh-data)
   --compact-vectors      Persist dense vectors in CompactSq8 format (~4x smaller)
                          (env: MEMORYH_VECTOR_STORAGE=compact_sq8)
@@ -182,14 +278,28 @@ Options:
     eprintln!(
         "\
   -h, --help             Print this help message
-  -V, --version          Print version"
+  -V, --version          Print version
+
+Store mode is read-only for a model-bound directory or existing vectors.
+Use both model directories with an Engine build to enable semantic writes."
     );
 }
 
-enum Backend {
-    Store(SharedStore),
+struct SearchHits {
+    ranked: Vec<Record>,
+    background: Vec<Record>,
+    summary_sources: std::collections::BTreeMap<String, Vec<String>>,
     #[cfg(feature = "engine")]
-    Engine(memoryh::engine::MemoryEngine),
+    evidence: Option<(Vec<memoryh::engine::DeliveryBlock>, usize, usize)>,
+}
+
+enum Backend {
+    Store {
+        db: SharedStore,
+        read_only: bool,
+    },
+    #[cfg(feature = "engine")]
+    Engine(Box<memoryh::engine::MemoryEngine>),
 }
 
 impl Backend {
@@ -200,22 +310,37 @@ impl Backend {
                 .ort_lib
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("libonnxruntime.so"));
-            let models =
-                memoryh::engine::EngineModels::load(enc, rerank, &ort, config.threads)?;
-            let engine = memoryh::engine::MemoryEngine::open(
-                &config.dir,
-                config.options.clone(),
-                models,
-            )?;
-            return Ok(Self::Engine(engine));
+            let models = memoryh::engine::EngineModels::load(enc, rerank, &ort, config.threads)?;
+            let engine =
+                memoryh::engine::MemoryEngine::open(&config.dir, config.options.clone(), models)?;
+            return Ok(Self::Engine(Box::new(engine)));
         }
-        let store = Store::open(&config.dir, config.options.clone())?.into_shared();
-        Ok(Self::Store(store))
+        Ok(Self::from_store(Store::open(
+            &config.dir,
+            config.options.clone(),
+        )?))
+    }
+
+    fn from_store(store: Store) -> Self {
+        Self::Store {
+            read_only: store.has_embedding_space(),
+            db: store.into_shared(),
+        }
+    }
+
+    fn read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Store {
+                read_only: true,
+                ..
+            }
+        )
     }
 
     fn mode_name(&self) -> &'static str {
         match self {
-            Self::Store(_) => "store",
+            Self::Store { .. } => "store",
             #[cfg(feature = "engine")]
             Self::Engine(_) => "engine",
         }
@@ -223,7 +348,7 @@ impl Backend {
 
     fn revision(&self) -> memoryh::Result<u64> {
         match self {
-            Self::Store(s) => s.revision(),
+            Self::Store { db, .. } => db.revision(),
             #[cfg(feature = "engine")]
             Self::Engine(e) => e.revision(),
         }
@@ -231,15 +356,31 @@ impl Backend {
 
     fn apply(&self, mutations: &[Mutation]) -> memoryh::Result<u64> {
         match self {
-            Self::Store(s) => s.apply(mutations),
+            Self::Store { db, .. } => db.apply(mutations),
             #[cfg(feature = "engine")]
             Self::Engine(e) => e.apply(mutations),
         }
     }
 
+    fn apply_if_unchanged(&self, mutations: &[Mutation], since: u64) -> memoryh::Result<u64> {
+        match self {
+            Self::Store { db, .. } => db.apply_if_unchanged(mutations, since),
+            #[cfg(feature = "engine")]
+            Self::Engine(e) => e.apply_if_unchanged(mutations, since),
+        }
+    }
+
+    fn get_with_revision(&self, key: &str) -> memoryh::Result<(u64, Option<Record>)> {
+        match self {
+            Self::Store { db, .. } => db.get_with_revision(key),
+            #[cfg(feature = "engine")]
+            Self::Engine(e) => e.get_with_revision(key),
+        }
+    }
+
     fn get(&self, key: &str) -> memoryh::Result<Option<Record>> {
         match self {
-            Self::Store(s) => s.get(key),
+            Self::Store { db, .. } => db.get(key),
             #[cfg(feature = "engine")]
             Self::Engine(e) => e.get(key),
         }
@@ -247,7 +388,7 @@ impl Backend {
 
     fn get_at(&self, key: &str, revision: u64) -> memoryh::Result<Option<Record>> {
         match self {
-            Self::Store(s) => s.get_at(key, revision),
+            Self::Store { db, .. } => db.get_at(key, revision),
             #[cfg(feature = "engine")]
             Self::Engine(e) => e.get_at(key, revision),
         }
@@ -255,39 +396,31 @@ impl Backend {
 
     fn get_by_id(&self, id: &str) -> memoryh::Result<Option<Record>> {
         match self {
-            Self::Store(s) => s.get_by_id(id),
+            Self::Store { db, .. } => db.get_by_id(id),
             #[cfg(feature = "engine")]
             Self::Engine(e) => e.get_by_id(id),
         }
     }
 
-    fn history(&self, key: &str) -> memoryh::Result<Vec<Version>> {
+    fn history_with_revision(&self, key: &str) -> memoryh::Result<(u64, Vec<Version>)> {
         match self {
-            Self::Store(s) => s.history(key),
+            Self::Store { db, .. } => db.history_with_revision(key),
             #[cfg(feature = "engine")]
-            Self::Engine(e) => e.history(key),
+            Self::Engine(e) => e.history_with_revision(key),
         }
     }
 
-    fn compact_sealed_vectors(&self, keep_recent_fp32: usize) -> memoryh::Result<CompactionStats> {
+    fn compact_vectors(&self, options: CompactionOptions) -> memoryh::Result<CompactionStats> {
         match self {
-            Self::Store(s) => s.compact_sealed_vectors(keep_recent_fp32),
+            Self::Store { db, .. } => db.compact_vectors_with(options),
             #[cfg(feature = "engine")]
-            Self::Engine(e) => e.compact_sealed_vectors(keep_recent_fp32),
-        }
-    }
-
-    fn compact_vectors(&self) -> memoryh::Result<CompactionStats> {
-        match self {
-            Self::Store(s) => s.compact_vectors(),
-            #[cfg(feature = "engine")]
-            Self::Engine(e) => e.compact_vectors(),
+            Self::Engine(e) => e.compact_vectors_with(options),
         }
     }
 
     fn archive_retired_segments(&self, keep_recent: u64) -> memoryh::Result<u64> {
         match self {
-            Self::Store(s) => s.archive_retired_segments(keep_recent),
+            Self::Store { db, .. } => db.archive_retired_segments(keep_recent),
             #[cfg(feature = "engine")]
             Self::Engine(e) => e.archive_retired_segments(keep_recent),
         }
@@ -299,9 +432,10 @@ impl Backend {
         top_k: usize,
         filter: &MemoryFilter,
         args: &Map<String, Value>,
-    ) -> Result<Value, String> {
+        tagged: memoryh::TaggedContext<'_>,
+    ) -> Result<SearchHits, String> {
         match self {
-            Self::Store(s) => {
+            Self::Store { db, .. } => {
                 for name in ["question_date", "as_of_ms", "hybrid"] {
                     if args.get(name).is_some_and(|v| !v.is_null()) {
                         return Err(format!(
@@ -309,8 +443,8 @@ impl Backend {
                         ));
                     }
                 }
-                let records = s
-                    .retrieve_filtered(
+                let (ranked, background) = db
+                    .retrieve_with_tagged_context(
                         &[Query {
                             text: query,
                             embedding: None,
@@ -321,13 +455,16 @@ impl Backend {
                         },
                         SearchMethod::Keywords,
                         filter,
+                        tagged,
                     )
                     .map_err(|e| e.to_string())?;
-                Ok(json!({
-                    "mode": "store",
-                    "count": records.len(),
-                    "records": records.iter().map(record_json).collect::<Vec<_>>(),
-                }))
+                Ok(SearchHits {
+                    ranked,
+                    background,
+                    summary_sources: Default::default(),
+                    #[cfg(feature = "engine")]
+                    evidence: None,
+                })
             }
             #[cfg(feature = "engine")]
             Self::Engine(e) => {
@@ -340,9 +477,10 @@ impl Backend {
                     ..Default::default()
                 };
                 if let Some(raw_date) = question_date.as_deref() {
-                    let parsed = memoryh::engine::session_date(raw_date).ok_or_else(|| {
-                        format!("invalid question_date {raw_date:?}, expected YYYY-MM-DD")
-                    })?;
+                    let parsed =
+                        memoryh::engine::parse_question_date(raw_date).ok_or_else(|| {
+                            format!("invalid question_date {raw_date:?}, expected YYYY-MM-DD")
+                        })?;
                     context.question_date = Some(parsed);
                 }
                 let mode = if hybrid {
@@ -350,41 +488,38 @@ impl Backend {
                 } else {
                     memoryh::engine::EvidenceMode::OriginalsOnly
                 };
-                let profile = e
-                    .retrieve_with_options(query, Some(top_k), &context, mode)
+                let (profile, background) = e
+                    .retrieve_with_tagged_context(query, Some(top_k), &context, mode, tagged)
                     .map_err(|err| err.to_string())?;
-                let blocks: Vec<Value> = profile
-                    .delivery_blocks
-                    .iter()
-                    .map(|b| {
-                        let mut block = json!({
-                            "anchor_ids": b.anchor_ids,
-                            "source_ids": b.source_ids,
-                            "text": b.text,
-                        });
-                        if let Some(lines) = &b.line_sources {
-                            block["line_sources"] = json!(lines);
-                        }
-                        block
-                    })
-                    .collect();
-                Ok(json!({
-                    "mode": "engine",
-                    "count": profile.records.len(),
-                    "delivery_blocks": blocks,
-                    "records": profile.records.iter().map(record_json).collect::<Vec<_>>(),
-                    "recomputed_vectors": profile.recomputed_vectors,
-                }))
+                Ok(SearchHits {
+                    ranked: profile.records,
+                    background,
+                    summary_sources: profile.summary_sources,
+                    evidence: Some((
+                        profile.delivery_blocks,
+                        profile.recomputed_vectors,
+                        profile.scoped_vectors,
+                    )),
+                })
             }
         }
     }
 }
 
 struct Server {
+    requests: retry::Requests,
     backend: Backend,
+    tools: Vec<Value>,
     dir: PathBuf,
     vector_storage: VectorStorage,
     default_namespace: Option<String>,
+}
+
+fn mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "memory_remember" | "memory_put" | "memory_replace" | "memory_retract" | "memory_compact"
+    )
 }
 
 impl Server {
@@ -394,85 +529,18 @@ impl Server {
         vector_storage: VectorStorage,
         default_namespace: Option<String>,
     ) -> Self {
+        let mut tools = tool_definitions(backend.mode_name() == "engine");
+        if backend.read_only() {
+            tools.retain(|t| !mutating_tool(t["name"].as_str().unwrap()));
+        }
         Self {
+            requests: Default::default(),
+            tools,
             backend,
             dir,
             vector_storage,
             default_namespace,
         }
-    }
-
-    fn handle_line(&self, line: &str) -> Option<Value> {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                return Some(jsonrpc_error(
-                    Value::Null,
-                    -32700,
-                    &format!("parse error: {err}"),
-                ));
-            }
-        };
-        let Some(obj) = req.as_object() else {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                "invalid JSON-RPC request object",
-            ));
-        };
-        let id = obj.get("id").cloned();
-        let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return id.map(|id| jsonrpc_error(id, -32600, "missing method"));
-        };
-        // Notifications have no `id` and must not receive a response.
-        let Some(id) = id else {
-            return None;
-        };
-        let params = obj.get("params");
-        let response = match method {
-            "initialize" => self.handle_initialize(params),
-            "ping" => Ok(json!({})),
-            "tools/list" => {
-                Ok(json!({ "tools": tool_definitions(!matches!(self.backend, Backend::Store(_))) }))
-            }
-            "tools/call" => self.handle_tool_call(params),
-            _ => Err((-32601, format!("method not found: {method}"))),
-        };
-        Some(match response {
-            Ok(result) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result,
-            }),
-            Err((code, msg)) => jsonrpc_error(id, code, &msg),
-        })
-    }
-
-    fn handle_initialize(&self, params: Option<&Value>) -> Result<Value, (i64, String)> {
-        let requested = params
-            .and_then(|p| p.get("protocolVersion"))
-            .and_then(Value::as_str)
-            .unwrap_or(DEFAULT_PROTOCOL);
-        let negotiated = if SUPPORTED_PROTOCOLS.contains(&requested) {
-            requested
-        } else {
-            DEFAULT_PROTOCOL
-        };
-        Ok(json!({
-            "protocolVersion": negotiated,
-            "capabilities": {
-                "tools": { "listChanged": false }
-            },
-            "serverInfo": {
-                "name": SERVER_NAME,
-                "version": SERVER_VERSION,
-            },
-            "instructions": "MemoryH is an embedded MVCC-versioned long-term memory store. Use `memory_put` for new keys, `memory_replace` (with the current `expected_id`) to update existing keys without leaking stale facts, `memory_retract` to hide obsolete keys while retaining audit history, and `memory_search` to recall active memories (supporting `namespace` and `tags` filters). For multi-turn conversations, pass `session_id` + `turn_index` (or key `<session_id>:<turn_no>`) and date-prefixed `source` (`YYYY-MM-DD ...`).",
-        }))
     }
 
     fn handle_tool_call(&self, params: Option<&Value>) -> Result<Value, (i64, String)> {
@@ -489,7 +557,34 @@ impl Server {
             Some(Value::Object(map)) => map,
             Some(_) => return Err((-32602, "tool arguments must be a JSON object".to_owned())),
         };
+        if self.backend.read_only() && mutating_tool(name) {
+            return Ok(tool_error(
+                "this directory has an embedding space and is read-only in Store mode. Reopen in Engine mode with the original models to write",
+            ));
+        }
+        // A misspelt precondition or scope must not silently turn into a
+        // different operation. Use the same backend-specific schema clients see.
+        if let Some(schema) = self
+            .tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .map(|t| &t["inputSchema"])
+            && let Some((field, _)) = args.iter().find(|(field, value)| {
+                let field = field.as_str();
+                schema["properties"].get(field).is_none()
+                    && !(matches!(name, "memory_search" | "memory_recall")
+                        && matches!(field, "as_of_ms" | "question_date" | "hybrid")
+                        && value.is_null())
+            })
+        {
+            return Ok(tool_error(&format!(
+                "unsupported parameter `{field}` for {name} in {} mode",
+                self.backend.mode_name()
+            )));
+        }
         let outcome = match name {
+            "memory_remember" => self.tool_remember(args),
+            "memory_recall" => self.tool_recall(args),
             "memory_put" => self.tool_put(args),
             "memory_replace" => self.tool_replace(args),
             "memory_retract" => self.tool_retract(args),
@@ -505,54 +600,57 @@ impl Server {
         })
     }
 
-    fn build_memory(&self, args: &Map<String, Value>) -> Result<Memory, String> {
-        let key = req_str(args, "key")?;
-        let body = req_str(args, "body")?;
-        let id = match opt_str(args, "id")? {
-            Some(id) if !id.is_empty() => id,
-            Some(_) => return Err("id must not be empty".into()),
-            None => generate_id(),
+    fn build_memory(
+        &self,
+        args: &Map<String, Value>,
+        previous: Option<&Memory>,
+    ) -> Result<Memory, String> {
+        let key = original_key(args)?;
+        let prior = previous.and_then(|m| m.meta.as_deref());
+        let strings = |field: &str, get: fn(&MemoryMeta) -> &Vec<String>| {
+            if args.get(field).is_none_or(Value::is_null) {
+                return Ok(prior.map(get).cloned().unwrap_or_default());
+            }
+            opt_str_vec(args, field)
         };
-        let source = opt_str(args, "source")?.unwrap_or_default();
-        let namespace = resolve_namespace(args, self.default_namespace.as_deref())?;
-        let tags = opt_str_vec(args, "tags")?;
-        let entities = opt_str_vec(args, "entities")?;
-        let session_id = opt_str(args, "session_id")?;
-        let role = opt_str(args, "role")?;
-        let turn_index = opt_u64(args, "turn_index")?;
-        let timestamp_ms = opt_i64(args, "timestamp_ms")?;
-
-        let has_meta = namespace.is_some()
-            || !tags.is_empty()
-            || !entities.is_empty()
-            || session_id.is_some()
-            || role.is_some()
-            || turn_index.is_some()
-            || timestamp_ms.is_some();
-
-        let mut memory = Memory {
-            meta: None,
-            id,
-            key,
-            source,
-            body,
+        let meta = MemoryMeta {
+            namespace: if previous.is_some() && !args.contains_key("namespace") {
+                prior.and_then(|m| m.namespace.clone())
+            } else {
+                resolve_namespace(args, self.default_namespace.as_deref())?
+            },
+            tags: strings("tags", |m| &m.tags)?,
+            entities: strings("entities", |m| &m.entities)?,
+            session_id: opt_str(args, "session_id")?.or_else(|| prior?.session_id.clone()),
+            role: opt_str(args, "role")?.or_else(|| prior?.role.clone()),
+            turn_index: opt_u64(args, "turn_index")?.or_else(|| prior?.turn_index),
+            standalone: opt_bool(args, "standalone")?
+                .unwrap_or_else(|| prior.is_some_and(|m| m.standalone)),
+            timestamp_ms: opt_i64(args, "timestamp_ms")?.or_else(|| prior?.timestamp_ms),
         };
-        if has_meta {
-            memory = memory.with_metadata(MemoryMeta {
-                session_id,
-                turn_index,
-                timestamp_ms,
-                role,
-                tags,
-                namespace,
-                entities,
-            });
+        if meta.session_id.as_deref() == Some("")
+            || meta.role.as_deref().is_some_and(|s| s.trim().is_empty())
+        {
+            return Err("session_id and role must not be empty".into());
         }
-        Ok(memory)
+        let id = opt_str(args, "id")?.unwrap_or_else(generate_id);
+        if id.is_empty() {
+            return Err("id must not be empty".into());
+        }
+        Ok(Memory {
+            key,
+            body: req_str(args, "body")?,
+            id,
+            source: opt_str(args, "source")?
+                .or_else(|| previous.map(|m| m.source.clone()))
+                .unwrap_or_default(),
+            meta: (meta != MemoryMeta::default()).then(|| Box::new(meta)),
+        })
     }
 
     fn tool_put(&self, args: &Map<String, Value>) -> Result<Value, String> {
-        let memory = self.build_memory(args)?;
+        let mut memory = self.build_memory(args, None)?;
+        agent::ensure_context_tag(&mut memory);
         let id = memory.id.clone();
         let key = memory.key.clone();
         let revision = self
@@ -569,7 +667,16 @@ impl Server {
 
     fn tool_replace(&self, args: &Map<String, Value>) -> Result<Value, String> {
         let expected_id = req_str(args, "expected_id")?;
-        let memory = self.build_memory(args)?;
+        let current = self
+            .backend
+            .get(&original_key(args)?)
+            .map_err(|e| e.to_string())?
+            .filter(|r| r.memory.id == expected_id)
+            .ok_or("memory mutation conflict: expected_id is no longer active")?;
+        // Inherit exactly the version guarded by the CAS below, including its
+        // namespace when the caller did not explicitly supply one.
+        let mut memory = self.build_memory(args, Some(&current.memory))?;
+        agent::ensure_context_tag(&mut memory);
         let id = memory.id.clone();
         let key = memory.key.clone();
         let revision = self
@@ -589,7 +696,7 @@ impl Server {
     }
 
     fn tool_retract(&self, args: &Map<String, Value>) -> Result<Value, String> {
-        let key = req_str(args, "key")?;
+        let key = original_key(args)?;
         let expected_id = req_str(args, "expected_id")?;
         let revision = self
             .backend
@@ -606,13 +713,41 @@ impl Server {
         }))
     }
 
-    fn tool_search(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn search(
+        &self,
+        args: &Map<String, Value>,
+        top_k: usize,
+        tagged: memoryh::TaggedContext<'_>,
+    ) -> Result<SearchHits, String> {
         let query = req_str(args, "query")?;
-        let top_k = opt_u64(args, "top_k")?.unwrap_or(5).clamp(1, 50) as usize;
         let namespace = resolve_namespace(args, self.default_namespace.as_deref())?;
         let tags = opt_str_vec(args, "tags")?;
-        self.backend
-            .search(&query, top_k, &MemoryFilter { namespace, tags }, args)
+        self.backend.search(
+            &query,
+            top_k,
+            &MemoryFilter { namespace, tags },
+            args,
+            tagged,
+        )
+    }
+
+    fn tool_search(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let top_k = search_limit(args)?;
+        let hits = self.search(args, top_k, Default::default())?;
+        let payload = json!({
+            "mode": self.backend.mode_name(),
+            "count": hits.ranked.len(),
+            "records": hits.ranked.iter().map(record_json).collect::<Vec<_>>(),
+        });
+        #[cfg(feature = "engine")]
+        if let Some((blocks, recomputed, scoped)) = hits.evidence {
+            let mut payload = payload;
+            payload["delivery_blocks"] = json!(blocks);
+            payload["recomputed_vectors"] = json!(recomputed);
+            payload["scoped_vectors"] = json!(scoped);
+            return Ok(payload);
+        }
+        Ok(payload)
     }
 
     fn tool_get(&self, args: &Map<String, Value>) -> Result<Value, String> {
@@ -621,10 +756,9 @@ impl Server {
         let revision = opt_u64(args, "revision")?;
         let record = match (id, key, revision) {
             (Some(id), _, _) => self.backend.get_by_id(&id).map_err(|e| e.to_string())?,
-            (None, Some(key), Some(rev)) => self
-                .backend
-                .get_at(&key, rev)
-                .map_err(|e| e.to_string())?,
+            (None, Some(key), Some(rev)) => {
+                self.backend.get_at(&key, rev).map_err(|e| e.to_string())?
+            }
             (None, Some(key), None) => self.backend.get(&key).map_err(|e| e.to_string())?,
             (None, None, _) => return Err("either `key` or `id` is required".into()),
         };
@@ -638,18 +772,22 @@ impl Server {
     }
 
     fn tool_audit(&self, args: &Map<String, Value>) -> Result<Value, String> {
-        let current_revision = self.backend.revision().map_err(|e| e.to_string())?;
         let Some(key) = opt_str(args, "key")? else {
+            let current_revision = self.backend.revision().map_err(|e| e.to_string())?;
             return Ok(json!({
                 "mode": self.backend.mode_name(),
                 "dir": self.dir.display().to_string(),
                 "revision": current_revision,
+                "read_only": self.backend.read_only(),
                 "vector_storage": self.vector_storage,
                 "default_namespace": self.default_namespace,
             }));
         };
         let include_records = opt_bool(args, "include_records")?.unwrap_or(false);
-        let versions = self.backend.history(&key).map_err(|e| e.to_string())?;
+        let (current_revision, versions) = self
+            .backend
+            .history_with_revision(&key)
+            .map_err(|e| e.to_string())?;
         let mut items = Vec::with_capacity(versions.len());
         for v in versions {
             let mut entry = json!({
@@ -675,21 +813,21 @@ impl Server {
     fn tool_compact(&self, args: &Map<String, Value>) -> Result<Value, String> {
         let compact = opt_bool(args, "compact_vectors")?.unwrap_or(true);
         let rotate_active = opt_bool(args, "rotate_active")?.unwrap_or(false);
-        let keep_recent_fp32 = opt_u64(args, "keep_recent_fp32")?;
+        let keep_recent_fp32 = usize::try_from(opt_u64(args, "keep_recent_fp32")?.unwrap_or(0))
+            .map_err(|_| "keep_recent_fp32 is too large")?;
         let archive_keep_recent = opt_u64(args, "archive_keep_recent")?;
 
         let stats = if compact {
-            if let Some(keep) = keep_recent_fp32 {
-                self.backend
-                    .compact_sealed_vectors(keep as usize)
-                    .map_err(|e| e.to_string())?
-            } else if rotate_active {
-                self.backend.compact_vectors().map_err(|e| e.to_string())?
-            } else {
-                self.backend
-                    .compact_sealed_vectors(0)
-                    .map_err(|e| e.to_string())?
-            }
+            self.backend
+                .compact_vectors(CompactionOptions {
+                    rotate_active,
+                    keep_recent_fp32,
+                })
+                .map_err(|e| e.to_string())?
+        } else if rotate_active || keep_recent_fp32 > 0 {
+            return Err(
+                "rotate_active and keep_recent_fp32 require compact_vectors to be enabled".into(),
+            );
         } else {
             CompactionStats::default()
         };
@@ -711,12 +849,18 @@ impl Server {
 }
 
 fn generate_id() -> String {
-    let ms = SystemTime::now()
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis();
+        .as_nanos();
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("mem-{ms}-{seq}")
+    format!("mem-{nanos}-{}-{seq}", std::process::id())
+}
+
+fn original_key(args: &Map<String, Value>) -> Result<String, String> {
+    let key = req_str(args, "key")?;
+    memoryh::validate_original_key(&key).map_err(|e| e.to_string())?;
+    Ok(key)
 }
 
 fn req_str(args: &Map<String, Value>, key: &str) -> Result<String, String> {
@@ -761,6 +905,13 @@ fn opt_u64(args: &Map<String, Value>, key: &str) -> Result<Option<u64>, String> 
     }
 }
 
+fn search_limit(args: &Map<String, Value>) -> Result<usize, String> {
+    match opt_u64(args, "top_k")?.unwrap_or(5) {
+        n @ 1..=50 => Ok(n as usize),
+        _ => Err("top_k must be between 1 and 50".into()),
+    }
+}
+
 fn opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -787,7 +938,9 @@ fn resolve_namespace(
         None => Ok(default_namespace.map(str::to_owned)),
         Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
-        Some(Value::String(_)) => Err("`namespace` must not be empty (use null for default)".into()),
+        Some(Value::String(_)) => {
+            Err("`namespace` must not be empty (use null for the unnamed namespace)".into())
+        }
         Some(_) => Err("`namespace` must be a string or null".into()),
     }
 }
@@ -838,10 +991,11 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
 fn metadata_schema_properties() -> Map<String, Value> {
     let Value::Object(map) = json!({
         "source": { "type": "string", "description": "Optional provenance or date prefix such as '2026-06-10 Session 1'." },
-        "namespace": { "type": ["string", "null"], "description": "Tenant/project namespace for scoped search isolation." },
+        "namespace": { "type": ["string", "null"], "description": "Default search scope for this record. Keys are unique across the directory. Null selects the unnamed namespace." },
         "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags for AND-filtered search." },
         "session_id": { "type": "string", "description": "Conversation session ID (paired with turn_index for entity inheritance and neighbor expansion)." },
         "turn_index": { "type": "integer", "minimum": 0, "description": "Numeric turn index within session_id." },
+        "standalone": { "type": "boolean", "description": "Keep session coordinates as provenance only. Disable session inheritance and neighbour links. Omit to keep the current setting." },
         "role": { "type": "string", "description": "Speaker role, e.g. 'user' or 'assistant'." },
         "timestamp_ms": { "type": "integer", "description": "UTC Unix timestamp in milliseconds." },
         "entities": { "type": "array", "items": { "type": "string" }, "description": "Optional extracted entity names to strengthen session-local BM25 inheritance." }
@@ -855,7 +1009,7 @@ fn tool_definitions(engine: bool) -> Vec<Value> {
     let mut put_props = Map::new();
     put_props.insert(
         "key".into(),
-        json!({ "type": "string", "description": "Logical key (e.g. 'prefs.coffee' or '<session>:<turn>'). Must not currently have an active version." }),
+        json!({ "type": "string", "description": "Logical key (e.g. 'prefs.coffee' or '<session>:<turn>'). Must not currently have an active version. personal.preference.<name>, prefs.<name> and project.<slug>.<name> add context tags automatically. The __derived__/ prefix is reserved." }),
     );
     put_props.insert(
         "body".into(),
@@ -893,28 +1047,61 @@ fn tool_definitions(engine: bool) -> Vec<Value> {
         "tags": { "type": "array", "items": { "type": "string" }, "description": "Require all specified tags." }
     });
     if engine {
-        search_props["question_date"] =
-            json!({ "type": "string", "description": "Inclusive YYYY-MM-DD cutoff." });
+        search_props["question_date"] = json!({
+            "type": "string",
+            "format": "date",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "description": "Inclusive UTC calendar date in YYYY-MM-DD format. Use as_of_ms for an exact time."
+        });
         search_props["as_of_ms"] =
             json!({ "type": "integer", "description": "Inclusive UTC Unix millisecond cutoff." });
         search_props["hybrid"] = json!({ "type": "boolean", "default": false, "description": "Allow distilled summary and rollup cards alongside originals." });
     }
 
+    let mut remember_props = put_props.clone();
+    remember_props.remove("id");
+    remember_props.insert("key".into(), json!({
+        "type": "string", "description": "Stable, directory-wide key. personal.preference.<name>, prefs.<name> and project.<slug>.<name> add context tags automatically. The __derived__/ prefix is reserved."
+    }));
+    remember_props.insert("expected_id".into(), json!({
+        "type": "string", "minLength":1, "description": "Only update if this version is still active. Use when editing a known fact."
+    }));
+    remember_props.insert("request_id".into(), json!({
+        "type":"string", "minLength":1, "maxLength":128,
+        "description":"Unique ID for one logical save. Retry a timeout with the same arguments and ID, even after restart. A replay returns the original version, which may no longer be active. After a conflict, read the current state and use a new request_id for a new save."
+    }));
+    let mut recall_props = search_props.clone();
+    recall_props["project"] = json!({"type":"string","description":"Project slug for project:<slug> context. Use namespace or tags for strict filtering."});
+    recall_props["include_preferences"] = json!({"type":"boolean","default":true,"description":"Include recent preferences. False also omits preference-tagged query hits."});
+    recall_props["max_chars"] = json!({"type":"integer","minimum":1,"maximum":32768,"default":4000,"description":"Total Unicode character budget for returned record bodies."});
     vec![
+        json!({
+            "name": "memory_remember",
+            "description": "Save one approved durable fact under a stable key. Creates, skips identical retries or replaces the active version in the same namespace. Omitted metadata is retained. Use memory_put for create-only.",
+            "inputSchema": {"type":"object","properties":remember_props,"required":["key","body"], "additionalProperties":false}
+        }),
+        json!({
+            "name": "memory_recall",
+            "description": "Start a task with one bounded context of ranked history, recent preferences and optional project facts. Each record indicates query match or background. Use memory_search for full evidence.",
+            "inputSchema": {"type":"object","properties":recall_props,"required":["query"], "additionalProperties":false},
+            "annotations": {"readOnlyHint":true}
+        }),
         json!({
             "name": "memory_put",
             "description": "Write a new MVCC-versioned memory under a logical key. Fails if the key already has an active version (use memory_replace to update existing keys).",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": put_props,
                 "required": ["key", "body"]
             }
         }),
         json!({
             "name": "memory_replace",
-            "description": "Atomically replace the current version of a key using MVCC optimistic concurrency (expected_id). Hides the old version from active search while preserving audit history.",
+            "description": "Atomically replace the current version of a key using MVCC optimistic concurrency (expected_id). Omitted metadata, including namespace, is retained. The old version remains in audit history.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": replace_props,
                 "required": ["key", "expected_id", "body"]
             }
@@ -924,6 +1111,7 @@ fn tool_definitions(engine: bool) -> Vec<Value> {
             "description": "Retract the current version of a key so it disappears from active search while keeping full immutable history.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "key": { "type": "string", "description": "Logical key to retract." },
                     "expected_id": { "type": "string", "description": "Current active version ID of `key`." }
@@ -940,6 +1128,7 @@ fn tool_definitions(engine: bool) -> Vec<Value> {
             },
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": search_props,
                 "required": ["query"]
             }
@@ -949,6 +1138,7 @@ fn tool_definitions(engine: bool) -> Vec<Value> {
             "description": "Read a memory record by logical key (current version or point-in-time at `revision`) or by immutable version `id` (including superseded or retracted versions).",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "key": { "type": "string", "description": "Logical key to look up." },
                     "revision": { "type": "integer", "minimum": 0, "description": "Optional committed revision number for point-in-time lookup with `key`." },
@@ -961,6 +1151,7 @@ fn tool_definitions(engine: bool) -> Vec<Value> {
             "description": "Inspect the full MVCC version timeline (puts, replacements, retractions) for a logical key, or return overall store status when `key` is omitted.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "key": { "type": "string", "description": "Logical key to audit (omit for overall store status)." },
                     "include_records": { "type": "boolean", "default": false, "description": "Include full record bodies for each version in the timeline." }
@@ -972,10 +1163,11 @@ fn tool_definitions(engine: bool) -> Vec<Value> {
             "description": "Strip raw FP32 vectors from cold sealed WAL segments into CompactSq8 (~75% smaller vectors) and/or archive fully retired WAL segments into .memoryh-archive/.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "compact_vectors": { "type": "boolean", "default": true, "description": "Whether to compact FP32 vectors to CompactSq8." },
-                    "keep_recent_fp32": { "type": "integer", "minimum": 0, "description": "Keep the newest N sealed segments in FP32 while compacting older ones." },
-                    "rotate_active": { "type": "boolean", "default": false, "description": "Rotate the active WAL segment before compacting all sealed segments." },
+                    "keep_recent_fp32": { "type": "integer", "minimum": 0, "default": 0, "description": "Leave the newest N sealed segments untouched, counted after any rotation. Requires compact_vectors when non-zero." },
+                    "rotate_active": { "type": "boolean", "default": false, "description": "Seal the nonempty active WAL before applying keep_recent_fp32. Requires compact_vectors." },
                     "archive_keep_recent": { "type": "integer", "minimum": 0, "description": "If set, move fully retired sealed segments older than the newest N segments to .memoryh-archive/." }
                 }
             }
@@ -998,8 +1190,9 @@ fn serve_stdio(server: &Server, reader: impl BufRead, mut writer: impl Write) ->
 fn run_with_config(config: Config) -> Result<(), String> {
     let backend = Backend::open(&config).map_err(|e| format!("failed to open MemoryH: {e}"))?;
     eprintln!(
-        "{SERVER_NAME} {SERVER_VERSION} ready (mode={}, dir={}, vector_storage={:?})",
+        "{SERVER_NAME} {SERVER_VERSION} opened (mode={}, read_only={}, dir={}, vector_storage={:?})",
         backend.mode_name(),
+        backend.read_only(),
         Path::new(&config.dir).display(),
         config.options.vector_storage
     );
@@ -1009,10 +1202,17 @@ fn run_with_config(config: Config) -> Result<(), String> {
         config.options.vector_storage,
         config.default_namespace,
     );
+    if let Some(http) = config.http {
+        return http.serve(server).map_err(|e| format!("HTTP server: {e}"));
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_stdio(&server, BufReader::new(stdin.lock()), BufWriter::new(stdout.lock()))
-        .map_err(|e| format!("stdio I/O error: {e}"))
+    serve_stdio(
+        &server,
+        BufReader::new(stdin.lock()),
+        BufWriter::new(stdout.lock()),
+    )
+    .map_err(|e| format!("stdio I/O error: {e}"))
 }
 
 fn main() {
@@ -1032,21 +1232,23 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "memoryh_mcp/agent_tests.rs"]
+mod agent_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn test_server(default_ns: Option<&str>) -> (tempfile::TempDir, Server) {
+    pub(super) fn test_server(default_ns: Option<&str>) -> (tempfile::TempDir, Server) {
         let dir = tempfile::tempdir().unwrap();
         let options = Options {
             segment_bytes: 2048,
             vector_storage: VectorStorage::CompactSq8,
             ..Default::default()
         };
-        let store = Store::open(dir.path(), options.clone())
-            .unwrap()
-            .into_shared();
+        let store = Store::open(dir.path(), options.clone()).unwrap();
         let server = Server::new(
-            Backend::Store(store),
+            Backend::from_store(store),
             dir.path().to_path_buf(),
             options.vector_storage,
             default_ns.map(str::to_owned),
@@ -1061,6 +1263,75 @@ mod tests {
     }
 
     #[test]
+    fn rotation_precedes_retention_even_when_zero_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Options::default()).unwrap();
+        let server = Server::new(
+            Backend::from_store(store),
+            dir.path().to_owned(),
+            VectorStorage::Fp32,
+            None,
+        );
+        let put = |id: &str| {
+            let db = match &server.backend {
+                Backend::Store { db, .. } => db,
+                #[cfg(feature = "engine")]
+                Backend::Engine(_) => unreachable!(),
+            };
+            db.apply_with_embeddings(
+                &[Mutation::Put(Memory {
+                    key: id.into(),
+                    id: id.into(),
+                    body: id.into(),
+                    ..Default::default()
+                })],
+                &[Some(&[1., 0.])],
+            )
+            .unwrap();
+        };
+        let compact = |args: Value| {
+            call(
+                &server,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"memory_compact","arguments":args}}),
+            )["result"]
+                .clone()
+        };
+        let rotate = |keep| {
+            compact(json!({"rotate_active":true,"keep_recent_fp32":keep}))
+            ["structuredContent"]["compacted_vectors"].as_u64().unwrap()
+        };
+        put("one");
+        assert_eq!(
+            compact(json!({"compact_vectors":false,"rotate_active":true}))["isError"],
+            true
+        );
+        assert_eq!(
+            compact(json!({"compact_vectors":false,"keep_recent_fp32":1}))["isError"],
+            true
+        );
+        assert!(
+            compact(json!({"compact_vectors":false,"keep_recent_fp32":0,"rotate_active":false}))
+                ["isError"]
+                .is_null()
+        );
+        assert!(!dir.path().join("0000000000000002.mhl").exists());
+        assert_eq!(rotate(1), 0);
+        assert!(dir.path().join("0000000000000002.mhl").is_file());
+        put("two");
+        assert_eq!(rotate(1), 1);
+        assert_eq!(rotate(0), 1);
+        assert!(!dir.path().join("0000000000000004.mhl").exists());
+        put("three");
+        assert_eq!(rotate(0), 1);
+        put("four");
+        assert_eq!(
+            compact(json!({"rotate_active":true}))["structuredContent"]["compacted_vectors"],
+            1
+        );
+    }
+
+    #[test]
     fn search_schema_and_validation_follow_the_open_backend() {
         let (_dir, server) = test_server(None);
         let list = call(
@@ -1071,7 +1342,16 @@ mod tests {
             tools.iter().find(|t| t["name"] == "memory_search").unwrap()["inputSchema"]["properties"].clone()
         };
         let store = properties(list["result"]["tools"].as_array().unwrap());
-        let engine = properties(&tool_definitions(true));
+        let definitions = tool_definitions(true);
+        let engine = properties(&definitions);
+        let recall = definitions
+            .iter()
+            .find(|t| t["name"] == "memory_recall")
+            .unwrap();
+        let date = &engine["question_date"];
+        assert_eq!(date["format"], "date");
+        assert_eq!(date["pattern"], "^[0-9]{4}-[0-9]{2}-[0-9]{2}$");
+        assert_eq!(recall["inputSchema"]["properties"]["question_date"], *date);
         let search = |params| {
             call(
                 &server,
@@ -1131,16 +1411,24 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "memoryh-mcp");
         assert!(
             server
-                .handle_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string())
+                .handle_line(
+                    &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string()
+                )
                 .is_none()
         );
         assert_eq!(
-            call(&server, json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))["result"],
+            call(
+                &server,
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })
+            )["result"],
             json!({})
         );
 
         // 2. tools/list
-        let tools = call(&server, json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
+        let tools = call(
+            &server,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        );
         let names: Vec<&str> = tools["result"]["tools"]
             .as_array()
             .unwrap()
@@ -1150,6 +1438,8 @@ mod tests {
         assert_eq!(
             names,
             [
+                "memory_remember",
+                "memory_recall",
                 "memory_put",
                 "memory_replace",
                 "memory_retract",
@@ -1297,7 +1587,10 @@ mod tests {
                 }
             }),
         );
-        assert_eq!(at_rev1["result"]["structuredContent"]["record"]["id"], "coffee-v1");
+        assert_eq!(
+            at_rev1["result"]["structuredContent"]["record"]["id"],
+            "coffee-v1"
+        );
 
         // 6. memory_retract + memory_audit
         let retract = call(
@@ -1345,7 +1638,10 @@ mod tests {
             }),
         );
         assert_eq!(status["result"]["structuredContent"]["revision"], 4);
-        assert_eq!(status["result"]["structuredContent"]["vector_storage"], "compact_sq8");
+        assert_eq!(
+            status["result"]["structuredContent"]["vector_storage"],
+            "compact_sq8"
+        );
 
         // 7. memory_compact succeeds cleanly
         let compact = call(
@@ -1407,5 +1703,75 @@ mod tests {
             }),
         );
         assert_eq!(hit["result"]["structuredContent"]["count"], 1);
+    }
+
+    #[test]
+    fn env_parsing_fails_closed_and_help_runs_first() {
+        assert_eq!(
+            parse_namespace_env(Err(env::VarError::NotPresent)),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_namespace_env(Ok("personal".into())),
+            Ok(Some("personal".into()))
+        );
+        assert!(parse_namespace_env(Ok(String::new())).is_err());
+        assert!(
+            parse_namespace_env(Err(env::VarError::NotUnicode(std::ffi::OsString::from(
+                "bad"
+            ))))
+            .is_err()
+        );
+
+        assert_eq!(
+            parse_vector_storage_env(Err(env::VarError::NotPresent)),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_vector_storage_env(Ok("compact_sq8".into())),
+            Ok(Some(VectorStorage::CompactSq8))
+        );
+        assert!(
+            parse_vector_storage_env(Err(env::VarError::NotUnicode(std::ffi::OsString::from(
+                "bad"
+            ))))
+            .is_err()
+        );
+
+        assert!(
+            Config::from_args([
+                "memoryh-mcp".into(),
+                "--http".into(),
+                "0.0.0.0:8787".into(),
+                "--help".into(),
+            ])
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            Config::from_args([
+                "memoryh-mcp".into(),
+                "--http".into(),
+                "0.0.0.0:8787".into(),
+                "--version".into(),
+            ])
+            .unwrap()
+            .is_none()
+        );
+        assert!(Config::from_args(["memoryh-mcp".into(), "--dir".into(), String::new()]).is_err());
+        #[cfg(feature = "engine")]
+        assert!(
+            Config::from_args(["memoryh-mcp".into(), "--ort-lib".into(), String::new()]).is_err()
+        );
+        let remember_schema = tool_definitions(false)
+            .into_iter()
+            .find(|t| t["name"] == "memory_remember")
+            .unwrap();
+        assert!(
+            remember_schema["inputSchema"]["properties"]["key"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("prefs.<name>")
+        );
     }
 }

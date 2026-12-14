@@ -111,6 +111,15 @@ export MEMORYH_DISTILL_CONCURRENCY=16
 
 ## 4. 编程式路由与宿主自定义回调
 
+#### 编码器与目录绑定
+
+同一目录里的向量必须使用相同的模型、权重、精度和输入格式。自定义空间名可用 1 到 160 个 ASCII 字母、数字、点、下划线和连字符。同一个空间名表示编码结果相互兼容，请在切换不兼容的模型时换用新空间并重建到新目录。
+
+- Python 的 `callbacks["embedding"]` 必须显式传入 `embedding_space`。例如，使用 `embedding_space="team-v1", embedding_dimension=768` 声明一个 768 维模型。回调优先于 HTTP 配置，省略维度时默认 1024。
+- HTTP 编码器通过 `MEMORYH_EMBED_SPACE` 声明空间。如需指定维度，同时设置 `MEMORYH_EMBED_DIMENSION`。没有编码回调时，Python 的同名构造参数 `embedding_space` 和 `embedding_dimension` 也作用于 HTTP 后端。两处都声明的值必须一致。只使用内置本地编码器时请省略这两个参数。
+- Rust 自定义 HTTP 模型通过 `HttpEmbeddingAdapter::new(...)?.with_space("team-v1", 768)?` 绑定。只有模型名恰为 `Qwen/Qwen3-Embedding-0.6B` 或 `Qwen3-Embedding-0.6B` 的 HTTP 配置默认沿用 Qwen FP16 空间。精度或输入约定不同的服务仍应指定独立空间名。
+- 旧目录若确实使用兼容的 1024 维 Qwen FP16 编码，用 Python 常量 `memoryh_store.FP16_MARKER` 或环境值 `QWEN3_EMBEDDING_06B_FP16_V2` 即可继续使用。若旧库曾混用模型，或非 Qwen 模型曾沿用默认标记，请按下文重编码原始事务。改名无法修复已经写入的向量。
+
 ### 4.1 Rust `ModelRouter` 编程式配置
 
 ```rust
@@ -179,7 +188,7 @@ record = engine.get_at("team-a:release", revision)
 history = engine.history("team-a:release")
 ```
 
-构造函数接受 `cache_bytes` 与 `segment_bytes`。自定义 embedding 回调用 `embedding_space` 和 `embedding_dimension` 声明空间及维度。重排回调可指定 `rerank_family="probability"` 或 `"log_odds"`，通过 `rerank_concurrency` 声明可同时处理的请求数。Rust 适配器可用 `ScoreCalibration::Linear` 配置原始分数的中心与尺度。查询参数 `as_of_ms` 可以区分同一天的不同时刻。
+构造函数接受 `cache_bytes` 与 `segment_bytes`。重排回调可指定 `rerank_family="probability"` 或 `"log_odds"`，通过 `rerank_concurrency` 声明可同时处理的请求数。Rust 适配器可用 `ScoreCalibration::Linear` 配置原始分数的中心与尺度。`question_date` 只接受有效日期 `YYYY-MM-DD`，查询包含 UTC 当天。要区分同一天内的不同时刻，请使用 `as_of_ms`。
 
 ### 4.4 Python 向量存储和压缩
 
@@ -190,6 +199,12 @@ history = engine.history("team-a:release")
 
 两个方法都会释放 Python GIL，返回含 `compacted_segments`、`compacted_vectors`、`bytes_before`、`bytes_after` 的字典。字节统计涵盖被替换的完整段。压缩不调用编码器，已是 SQ8 的向量不会再次量化。操作期间写入会等待，请为待替换段预留临时空间。
 
+### 会话更正的资源开销
+
+`MemoryEngine` 在成功提交后、返回调用方之前，用绑定的文档编码器刷新发生变化的后续输入。使用远端编码器时，更正、撤回或乱序写入也可能产生请求和费用。刷新失败时原事务仍然成功，后续查询需要这些向量时会重试。重试失败会返回编码错误，避免旧分数影响结果。顺序追加无需重新编码已有后文。
+
+`.memoryh-context/` 缓存自然会话中与原始输入不同的向量。每条缓存使用 `4 × 维数 + 33` 字节和少量共享页头，内存按需保存归一化 FP32 向量。此部分独立于 WAL 压缩和可选复算的 LRU 容量。备份时可以省略它，恢复后首次查询可能需要额外的文档编码。标签、时间等筛选临时产生的输入只进内存缓存。大范围筛选的冷查询成本取决于实际变化行数。详见[验收条件](context-consistency.md)。
+
 ## 5. 检索预算调优与跨精度迁移
 
 ### 检索与并发调优环境变量
@@ -197,8 +212,8 @@ history = engine.history("team-a:release")
 | 环境变量 | 默认值 | 作用说明 |
 | --- | --- | --- |
 | `MEMORYH_VECTOR_STORAGE` | `fp32` | 设为 `compact_sq8` 直接以紧凑 SQ8 格式落盘向量（减少约 74.6% 纯向量磁盘体积） |
-| `MEMORYH_COMPACT_RECOMPUTE_BUDGET` / `_SIGMA` | `16` / `2.0` | `CompactSq8` 选择性按需复算的单次查询最大复算条数（`0` 关闭复算）与统计误差带倍数（`inf` 启用最坏上界） |
-| `MEMORYH_EMBED_DIMENSION` / `MEMORYH_EMBED_SPACE` | Qwen 的默认空间 | 自定义 HTTP 编码器的输出维度与持久化空间标识 |
+| `MEMORYH_COMPACT_RECOMPUTE_BUDGET` / `_SIGMA` | `16` / `2.0` | 所有子问题和追问共享可选 SQ8 复算预算。`_SIGMA` 控制误差带倍数（`inf` 启用最坏上界）。预算设为 `0` 可关闭这部分复算。前文变化时仍要以可见输入计算相关性 |
+| `MEMORYH_EMBED_DIMENSION` / `MEMORYH_EMBED_SPACE` | 1024 维，标准 Qwen 名称可省略空间名 | 自定义 HTTP 编码器的输出维度与持久化空间标识 |
 | `MEMORYH_SCANN_LIB` | `target/scann-eval/deps/build/libscann_core.*` | 显式指定原生 ScaNN 桥接动态库路径 |
 | `MEMORYH_MAIN_CANDIDATES` | 本地 `24→64` / 远程 `64` | 整题送入 Yuanbao 重排的候选上限（显式设置时采用固定预算） |
 | `MEMORYH_ASPECT_CANDIDATES` | `16`（MiniLM 为 `40`） | 每个子问从向量与关键词榜交替保留的最大重排候选数 |
@@ -211,10 +226,22 @@ history = engine.history("team-a:release")
 
 ### 跨后端 / 跨精度无损重编码迁移
 
-当在 CPU INT8、Metal FP16 或 GGML `Q8_0` 等不同向量空间之间切换时，可在关闭源库后按原始事务顺序无损重编码至新目录：
+切换 CPU INT8、Metal FP16、GGML `Q8_0` 等向量空间，或修复旧版免模型写入缺少的向量时，先关闭源库。下列命令按原始事务顺序重编码到新目录。
 
 ```sh
 cargo run --locked --release --features engine --example reindex -- \
   "$SOURCE_STORE" "$OUTPUT_PARENT" target/memoryh-models/qwen \
   target/memoryh-models/yuanbao "$ONNX_RUNTIME_LIB"
 ```
+
+工具会读取已归档的日志段，保留主库的版本 ID 与修订号，并迁移存在的 MCP 请求登记目录 `.memoryh-mcp-requests-v1/`。成功后打印新目录路径。核对关键记录、语义命中和重试结果，再把服务的 `--dir` 指向新目录。源库不会被原地替换。
+
+旧版 Store 可能写入了带 `__derived__/` 前缀的原始记录。重建工具会在加载模型前检查全部历史，包括已撤回的键。发现冲突时会报告总数并列出最多 8 个键及各自的首次写入修订号。确认目标前缀后，在上面的命令末尾追加 `--rename-reserved legacy/`，即可把 `__derived__/saved` 的全部版本和撤回记录迁移到 `legacy/saved`。目标键曾经使用过就会终止，换一个前缀即可重试。
+
+为避免把独立的历史键误识别为同一会话轮次，工具会给符合轮次格式的目标键加上 `~` 后缀，例如 `legacy/D:1~`。原本以 `~` 结尾的键也会多加一个 `~`。新目录里的 `.memoryh-key-map-v1.json` 记录实际映射。
+
+保留键若带有显式 `turn_index`，重建后会附上 `standalone: true`，保留原始 `session_id`、轮次、实体和其他元数据。这些记录不占用会话坐标，也不向相邻记录传递实体。重建工具会在加载模型前顺序扫描一次源 WAL，按事务顺序预检目标库的活跃坐标，未改名的旧库也会执行这一步。发生冲突时会报告首次冲突的修订号和两个原键。已撤回的坐标可以重新使用。
+
+写入独立记录后，使用支持该标志的新版程序读取此目录。保留迁移前的源库可供旧版程序使用。Rust 调用方如果手写了全部 `MemoryMeta` 字段，请补上 `standalone: false` 或使用 `..Default::default()`。
+
+已成功的 `memory_remember` 请求仍可带原始参数和原请求 ID 重试，结果会返回迁移后的键、原版本 ID 和当前活跃状态。映射只用于验证历史回执。新保存使用新键，建议同时分配新的请求 ID。再次重建或备份时要保留映射和请求登记目录。

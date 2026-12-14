@@ -12,6 +12,7 @@ pub(crate) struct PreparedText {
     pub(super) terms: Vec<(String, u32)>,
     pub(crate) anchors: Vec<String>,
     pub(super) len: usize,
+    pub(super) user: bool,
 }
 impl PreparedText {
     pub(crate) fn batch(mutations: &[crate::Mutation]) -> Vec<Option<Self>> {
@@ -72,6 +73,9 @@ impl PreparedText {
                 .collect(),
             anchors: Self::session_anchors(key, body, meta),
             len,
+            user: body
+                .split_once(':')
+                .is_some_and(|(role, _)| role.trim().eq_ignore_ascii_case("user")),
         }
     }
 }

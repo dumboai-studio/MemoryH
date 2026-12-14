@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use super::{RetrievalIndex, TreeLayout, dot, normalize};
+use super::{MemoryFilter, RetrievalIndex, TreeLayout, dot, normalize};
 
 pub(super) struct Tree {
+    layout: TreeLayout,
+    filter: MemoryFilter,
     branches: Vec<Branch>,
 }
 
@@ -18,10 +20,14 @@ pub(super) struct Leaf {
 }
 
 impl Tree {
+    pub(super) fn matches(&self, layout: &TreeLayout, filter: &MemoryFilter) -> bool {
+        &self.layout == layout && &self.filter == filter
+    }
+
     pub(super) fn build(
         index: &RetrievalIndex,
         layout: &TreeLayout,
-        filter: &super::MemoryFilter,
+        filter: &MemoryFilter,
     ) -> Self {
         let vectors: BTreeMap<_, _> = index.vector_entries(filter).collect();
         let groups: Vec<_> = match layout {
@@ -89,7 +95,11 @@ impl Tree {
                 })
             })
             .collect();
-        Self { branches }
+        Self {
+            layout: layout.clone(),
+            filter: filter.clone(),
+            branches,
+        }
     }
 
     pub(super) fn route<'a>(&'a self, query: &[f32], beam_width: usize) -> Vec<&'a Leaf> {

@@ -1,10 +1,16 @@
 use std::ops::Range;
 
-use crate::{Error, Mutation, Result, VectorStorage};
+use crate::{Error, MemoryMeta, Mutation, Result, VectorStorage};
 
 pub(crate) const SEGMENT_HEADER: &[u8; 8] = b"MEMH\x01\0\0\0";
 pub(crate) const FRAME_HEADER_SIZE: usize = 12;
 pub(crate) const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+// A metadata blob fits inside a 64 MiB batch. Flags in its length leave
+// the original seven-field bincode payload and unflagged WAL bytes intact.
+const STANDALONE: u32 = 1 << 31;
+// Only ambiguous named keys with an embedding need this distinction. Older
+// vectors for these records can contain another record's session header.
+const PLAIN_VECTOR: u32 = 1 << 30;
 /// Compact SQ8 header: [step: f32, norm: f32, residual: f32] in little-endian.
 pub(crate) const SQ8_HEADER_BYTES: usize = 12;
 
@@ -56,7 +62,10 @@ pub(crate) enum StoredEmbedding<'a> {
     /// Raw little-endian f32 coordinates (length = dim * 4).
     Fp32(&'a [u8]),
     /// Compact SQ8 payload: 12-byte [step, norm, residual] f32 header + dim i8 codes.
-    Sq8 { dim: usize, bytes: &'a [u8] },
+    Sq8 {
+        dim: usize,
+        bytes: &'a [u8],
+    },
 }
 
 impl<'a> StoredEmbedding<'a> {
@@ -67,6 +76,7 @@ impl<'a> StoredEmbedding<'a> {
 
 pub(crate) struct Entry<'a> {
     pub(crate) indexed: bool,
+    pub(crate) legacy_context: bool,
     pub(crate) operation: Operation<'a>,
     pub(crate) span: Range<usize>,
     pub(crate) embedding: StoredEmbedding<'a>,
@@ -142,6 +152,17 @@ pub(crate) fn encode_batch_with_storage(
     embeddings: Option<&[Option<&[f32]>]>,
     storage: VectorStorage,
 ) -> Result<Vec<u8>> {
+    crate::metadata::validate_originals(mutations)?;
+    encode_entries(mutations, embeddings, storage)
+}
+
+// Only the internal view writer may encode derived keys. Validation of the
+// records, embeddings and WAL format is identical on both paths.
+pub(super) fn encode_entries(
+    mutations: &[Mutation],
+    embeddings: Option<&[Option<&[f32]>]>,
+    storage: VectorStorage,
+) -> Result<Vec<u8>> {
     if let Some(embeddings) = embeddings {
         if embeddings.len() != mutations.len() {
             return Err(Error::Conflict(
@@ -186,14 +207,38 @@ pub(crate) fn encode_batch_with_storage(
                 }
                 if let Some(meta) = &memory.meta {
                     use bincode::Options as _;
+                    let MemoryMeta {
+                        session_id,
+                        turn_index,
+                        timestamp_ms,
+                        role,
+                        tags,
+                        namespace,
+                        entities,
+                        standalone,
+                    } = meta.as_ref();
                     let data = bincode::DefaultOptions::new()
                         .with_limit(MAX_BATCH_BYTES as u64)
-                        .serialize(meta)
+                        .serialize(&(
+                            session_id,
+                            turn_index,
+                            timestamp_ms,
+                            role,
+                            tags,
+                            namespace,
+                            entities,
+                        ))
                         .map_err(|_| Error::BatchTooLarge)?;
                     if data.len() + 4 > MAX_BATCH_BYTES.saturating_sub(payload.len()) {
                         return Err(Error::BatchTooLarge);
                     }
-                    payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                    let mut length = data.len() as u32;
+                    if *standalone {
+                        length |= STANDALONE;
+                    } else if embedding.is_some() && meta.scoped_empty_session(&memory.key) {
+                        length |= PLAIN_VECTOR;
+                    }
+                    payload.extend_from_slice(&length.to_le_bytes());
                     payload.extend(data);
                 }
                 if let Some(vector) = embedding {
@@ -340,7 +385,7 @@ pub(crate) fn decode_batch(payload: &[u8]) -> Result<(u64, Vec<Entry<'_>>)> {
     let mut entries = Vec::new();
     for _ in 0..count {
         let start = decoder.offset;
-        let operation = decoder.operation()?;
+        let (operation, legacy_context) = decoder.operation()?;
         let span = start..decoder.offset;
         let embedding = match payload[start] & 0x7f {
             4 | 5 => {
@@ -368,6 +413,7 @@ pub(crate) fn decode_batch(payload: &[u8]) -> Result<(u64, Vec<Entry<'_>>)> {
         };
         entries.push(Entry {
             indexed: !matches!(payload[start] & 0x7f, 6 | 7),
+            legacy_context,
             operation,
             span,
             embedding,
@@ -379,7 +425,7 @@ pub(crate) fn decode_batch(payload: &[u8]) -> Result<(u64, Vec<Entry<'_>>)> {
 
 pub(crate) fn decode_operation(payload: &[u8]) -> Result<Operation<'_>> {
     let mut decoder = Decoder { payload, offset: 0 };
-    let operation = decoder.operation()?;
+    let (operation, _) = decoder.operation()?;
     decoder.end()?;
     Ok(operation)
 }
@@ -409,12 +455,13 @@ impl<'a> Decoder<'a> {
             .map_err(|_| Error::Corrupt("invalid UTF-8 in mutation".into()))
     }
 
-    fn operation(&mut self) -> Result<Operation<'a>> {
+    fn operation(&mut self) -> Result<(Operation<'a>, bool)> {
         let tag = self.take(1)?[0];
         let annotated = tag & 0x80 != 0;
         let tag = tag & 0x7f;
-        match tag {
-            1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 => Ok(Operation::Write {
+        let mut plain_vector = false;
+        let operation = match tag {
+            1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 => Operation::Write {
                 id: self.string()?,
                 key: self.string()?,
                 source: self.string()?,
@@ -426,24 +473,41 @@ impl<'a> Decoder<'a> {
                 },
                 meta: if annotated {
                     use bincode::Options as _;
-                    let len = self.u32()? as usize;
+                    let length = self.u32()?;
+                    plain_vector = length & PLAIN_VECTOR != 0;
+                    let len = (length & !(STANDALONE | PLAIN_VECTOR)) as usize;
                     let data = self.take(len)?;
-                    Some(
+                    let (session_id, turn_index, timestamp_ms, role, tags, namespace, entities) =
                         bincode::DefaultOptions::new()
                             .with_limit(len as u64)
                             .deserialize(data)
-                            .map_err(|_| Error::Corrupt("invalid memory metadata".into()))?,
-                    )
+                            .map_err(|_| Error::Corrupt("invalid memory metadata".into()))?;
+                    Some(Box::new(MemoryMeta {
+                        session_id,
+                        turn_index,
+                        timestamp_ms,
+                        role,
+                        tags,
+                        namespace,
+                        entities,
+                        standalone: length & STANDALONE != 0,
+                    }))
                 } else {
                     None
                 },
-            }),
-            3 if !annotated => Ok(Operation::Retract {
+            },
+            3 if !annotated => Operation::Retract {
                 key: self.string()?,
                 expected_id: self.string()?,
-            }),
-            _ => Err(Error::Corrupt("unknown mutation type".into())),
+            },
+            _ => return Err(Error::Corrupt("unknown mutation type".into())),
+        };
+        let ambiguous = matches!(tag, 4 | 5 | 8 | 9)
+            && matches!(&operation, Operation::Write { key, meta: Some(m), .. } if m.scoped_empty_session(key));
+        if plain_vector && !ambiguous {
+            return Err(Error::Corrupt("unexpected plain vector flag".into()));
         }
+        Ok((operation, ambiguous && !plain_vector))
     }
 
     fn end(&self) -> Result<()> {
@@ -452,4 +516,78 @@ impl<'a> Decoder<'a> {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "engine"))]
+pub(crate) fn scoped_vector_frame(key: &str, legacy: bool) -> Result<Vec<u8>> {
+    let m = crate::Memory {
+        id: key.into(),
+        key: key.into(),
+        body: "bread".into(),
+        ..Default::default()
+    }
+    .with_metadata(MemoryMeta {
+        namespace: Some("team".into()),
+        ..Default::default()
+    });
+    let mut payload = encode_batch(&[Mutation::Put(m)], Some(&[Some(&[1.; 32])]))?;
+    // The pre-upgrade frame is byte-identical except for the metadata flag.
+    let mut reader = Decoder {
+        payload: &payload,
+        offset: 13,
+    };
+    for _ in 0..4 {
+        reader.string()?;
+    }
+    let offset = reader.offset;
+    let length = reader.u32()?;
+    assert_ne!(length & PLAIN_VECTOR, 0);
+    if legacy {
+        payload[offset..offset + 4].copy_from_slice(&(length & !PLAIN_VECTOR).to_le_bytes());
+    }
+    assert_eq!(decode_batch(&payload)?.1[0].legacy_context, legacy);
+    Ok(payload)
+}
+
+#[test]
+fn legacy_metadata_bytes_stay_stable_and_standalone_round_trips() -> Result<()> {
+    // Frozen seven-field encoding from the pre-standalone format, including
+    // a signed timestamp, namespace and both repeated fields.
+    let legacy = b"\x01\x01S\x01\x07\x01\x11\x01\x01u\x01\x01x\x01\x01a\x01\x01e";
+    for standalone in [false, true] {
+        let meta = MemoryMeta {
+            session_id: Some("S".into()),
+            turn_index: Some(7),
+            timestamp_ms: Some(-9),
+            role: Some("u".into()),
+            tags: vec!["x".into()],
+            namespace: Some("a".into()),
+            entities: vec!["e".into()],
+            standalone,
+        };
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(json.get("standalone").is_some(), standalone);
+        assert_eq!(serde_json::from_value::<MemoryMeta>(json).unwrap(), meta);
+        let binary = bincode::serialize(&meta).unwrap();
+        assert_eq!(bincode::deserialize::<MemoryMeta>(&binary).unwrap(), meta);
+        let memory = crate::Memory {
+            id: "a".into(),
+            key: "k".into(),
+            body: "x".into(),
+            ..Default::default()
+        }
+        .with_metadata(meta.clone());
+        let payload = encode_entries(&[Mutation::Put(memory)], None, VectorStorage::Fp32)?;
+        let length = legacy.len() as u32 | if standalone { STANDALONE } else { 0 };
+        // Batch header, tag, four length-prefixed strings with three bytes of data.
+        let at = 12 + 1 + 4 * 4 + 3;
+        assert_eq!(&payload[at..at + 4], &length.to_le_bytes());
+        assert_eq!(&payload[at + 4..], legacy);
+        let (_, entries) = decode_batch(&payload)?;
+        let Operation::Write { meta: decoded, .. } = &entries[0].operation else {
+            unreachable!()
+        };
+        assert_eq!(decoded.as_deref(), Some(&meta));
+    }
+    Ok(())
 }

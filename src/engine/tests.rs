@@ -174,24 +174,30 @@ mod hop_tests {
     fn disjoint_sessions_proceed_while_an_overlapping_writer_waits() {
         use std::sync::mpsc;
         let writers = SessionWriters::default();
+        let mut index = crate::RetrievalIndex::default();
+        for key in ["D2:1", "D1:1", "D1:7", "D3:2", "D4:8"] {
+            index.insert(key, key, "turn", None);
+        }
         let writes = |key: &str| Mutation::Retract {
-            key: key.into(),
+            // Logical keys do not expose the explicit session coordinates.
+            key: format!("host-{key}-fact"),
             expected_id: key.into(),
         };
         let first = [writes("D2:1"), writes("D1:1")];
-        let held = writers.acquire(&first, &Default::default());
+        let held = writers.acquire(&first, &index).unwrap();
         std::thread::scope(|scope| {
             let (done, rx) = mpsc::channel();
             let done2 = done.clone();
             let writers = &writers;
+            let index = &index;
             scope.spawn(move || {
                 let overlapping = [writes("D1:7"), writes("D3:2")];
-                let _guard = writers.acquire(&overlapping, &Default::default());
+                let _guard = writers.acquire(&overlapping, index).unwrap();
                 done.send("overlap").unwrap();
             });
             scope.spawn(move || {
                 let independent = [writes("D4:8")];
-                let _guard = writers.acquire(&independent, &Default::default());
+                let _guard = writers.acquire(&independent, index).unwrap();
                 done2.send("independent").unwrap();
             });
             assert_eq!(
@@ -499,8 +505,11 @@ fn fusion_keeps_cross_channel_winners() {
 #[test]
 fn different_encoder_cannot_claim_even_an_empty_marked_store() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), Options::default()).unwrap();
+    let mut store = Store::open(dir.path(), Options::default()).unwrap();
+    assert!(!store.has_embedding_space());
     bind_model(dir.path(), &store, MPS_MARKER, 1024).unwrap();
+    store.mark_model_bound();
+    assert!(store.has_embedding_space());
     assert!(bind_model(dir.path(), &store, MODEL_MARKER, 1024).is_err());
     assert!(bind_model(dir.path(), &store, Q8_MARKER, 1024).is_err());
     assert!(!dir.path().join(MODEL_MARKER).exists());

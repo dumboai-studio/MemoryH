@@ -46,29 +46,17 @@ pub(crate) struct EncodedBatch {
 
 impl EncodedBatch {
     pub(crate) fn commit(
-        mut self,
+        self,
         store: &SharedStore,
         mutations: &[Mutation],
-        chunk: usize,
+        unchanged_since: Option<u64>,
     ) -> Result<u64> {
         let vectors: Vec<_> = self
             .positions
             .iter()
             .map(|p| p.map(|i| self.values[i].as_slice()))
             .collect();
-        if mutations.is_empty() {
-            return store.apply_with_embeddings(&[], &[]);
-        }
-        let mut revision = 0;
-        let mut prepared = self.prepared.drain(..);
-        for (batch, rows) in mutations.chunks(chunk).zip(vectors.chunks(chunk)) {
-            revision = store.submit_prepared(
-                batch,
-                Some(rows),
-                prepared.by_ref().take(batch.len()).collect(),
-            )?;
-        }
-        Ok(revision)
+        store.submit_prepared(mutations, Some(&vectors), self.prepared, unchanged_since)
     }
 }
 
@@ -112,6 +100,30 @@ pub(crate) fn encode_inputs<'a>(
         positions,
         prepared: Vec::new(),
     })
+}
+
+/// Keep the same input ordering and exact-text deduplication as ingestion.
+/// Duplicate documents share the normalized result of a single forward pass.
+#[cfg(feature = "engine")]
+pub(crate) fn normalized_inputs<'a>(
+    texts: impl Iterator<Item = std::borrow::Cow<'a, str>>,
+    embed: impl FnOnce(&[&str]) -> Result<Vec<Vec<f32>>>,
+) -> Result<Vec<std::sync::Arc<Vec<f32>>>> {
+    let batch = encode_inputs(texts.map(Some), embed)?;
+    let values = batch
+        .values
+        .into_iter()
+        .map(|vector| {
+            crate::retrieval::normalize(vector.into_iter())
+                .map(std::sync::Arc::new)
+                .ok_or_else(|| inference_error("invalid document embedding"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(batch
+        .positions
+        .into_iter()
+        .map(|i| values[i.expect("every document has an input")].clone())
+        .collect())
 }
 
 #[cfg(feature = "engine")]

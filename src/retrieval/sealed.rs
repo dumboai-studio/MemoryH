@@ -201,7 +201,34 @@ impl RetrievalIndex {
         })
     }
 
-    pub(crate) fn install_segment(&mut self, loaded: Loaded, already_live: bool) {
+    // There are no historical dependency deltas. Only the original header
+    // fingerprint travels with a row. Check new rows against this segment's
+    // document and vector ranges before installing an incremental snapshot.
+    pub(crate) fn valid_segment(&self, loaded: &Loaded) -> bool {
+        let s = &loaded.segment;
+        if s.next_doc < self.next_doc || s.generation < self.vector_generation {
+            return false;
+        }
+        loaded.docs.iter().all(|(_, d)| {
+            (self.next_doc..s.next_doc).contains(&d.number)
+                && d.vector
+                    .is_none_or(|row| row > self.vector_generation && row <= s.generation)
+        })
+    }
+
+    pub(crate) fn restore_segment(&mut self, loaded: Loaded, retired: Vec<String>) {
+        let mut affected = BTreeSet::new();
+        for old in retired {
+            self.remove_in(&old, &mut affected);
+        }
+        self.install_segment(loaded, Some(affected));
+    }
+
+    pub(crate) fn seal_segment(&mut self, loaded: Loaded) {
+        self.install_segment(loaded, None);
+    }
+
+    fn install_segment(&mut self, loaded: Loaded, pending: Option<BTreeSet<u64>>) {
         let Loaded {
             segment,
             rows,
@@ -232,7 +259,7 @@ impl RetrievalIndex {
                     live: 0,
                 }
             });
-            if already_live {
+            if pending.is_none() {
                 list.hits.clear();
             } else {
                 list.live += new_hits;
@@ -251,9 +278,9 @@ impl RetrievalIndex {
         }
         self.frozen_docs.push_back(docs.clone());
         self.documents.clear();
-        if already_live {
+        let Some(mut affected) = pending else {
             return;
-        }
+        };
         self.logical_prefixes.extend(
             segment
                 .logical_prefixes
@@ -267,14 +294,14 @@ impl RetrievalIndex {
             let names = anchors
                 .next_if(|(at, _)| *at as usize == i)
                 .map_or_else(Vec::new, |(_, names)| names);
-            self.names.insert(doc.number, Arc::from(id));
+            self.names.insert(doc.number, Arc::from(id), doc.len);
             self.total_terms += doc.len;
             self.count += 1;
             if let Some(time) = times.remove(&doc.number) {
                 self.times.insert(doc.number, doc.vector, time);
             }
             if let Some(fields) = fields.remove(&doc.number) {
-                self.facets.insert(doc.number, doc.vector, fields);
+                self.facets.insert(doc.number, doc.vector, doc.len, fields);
             }
             #[cfg(feature = "engine")]
             if doc.user {
@@ -282,9 +309,15 @@ impl RetrievalIndex {
             }
             if let Some(generation) = doc.vector {
                 self.vector_ids.insert(generation, doc.number);
+                #[cfg(feature = "engine")]
+                if doc.context_signature == UNKNOWN_CONTEXT {
+                    self.mark_legacy_context(doc.number, generation);
+                }
             }
-            self.set_context(doc.key, doc.number, Some(names));
+            self.context
+                .set(doc.key, doc.number, Some(names), &mut affected);
         }
+        self.finish_context(affected);
         self.tree = Default::default();
     }
 }

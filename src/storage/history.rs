@@ -187,6 +187,16 @@ impl Locations {
         }
         None
     }
+    /// Unlike head_at, a retraction is itself a change, even for an empty head.
+    pub(super) fn last_change(&self, key: &str) -> Option<u64> {
+        let hash = Bloom::hash(key);
+        self.tables.iter().rev().find_map(|table| {
+            if !table.bloom.contains(hash) {
+                return None;
+            }
+            table.versions(key).last().map(|row| row.revision)
+        })
+    }
     pub(super) fn all_edits(&self) -> impl Iterator<Item = Edit> + '_ {
         self.tables.iter().flat_map(|table| {
             table.rows.as_slice().iter().map(|r| {

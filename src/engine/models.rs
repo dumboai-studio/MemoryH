@@ -15,9 +15,8 @@ use crate::inference::inference_error;
 use crate::retrieval::scann::ScannLibrary;
 use crate::{Result, Store};
 
-pub(super) const MPS_MARKER: &str = "QWEN3_EMBEDDING_06B_MPS_FP16_V2";
-pub(super) const Q8_MARKER: &str = "QWEN3_EMBEDDING_06B_GGML_Q8_0_V1";
-pub(super) const MODEL_MARKER: &str = "QWEN3_EMBEDDING_06B_INT8_V2";
+use crate::storage::binding::{BUILTIN, CUSTOM, LEGACY};
+pub(super) use crate::storage::binding::{MODEL_MARKER, MPS_MARKER, Q8_MARKER};
 
 /// Resident models can be shared by multiple store handles.
 #[derive(Clone)]
@@ -196,7 +195,7 @@ impl EngineModels {
         }
         let embedding = match embedding {
             Some(a) => Some(a),
-            None => adapters::embedding_from_env()?,
+            None => adapters::embedding_from_env(None, None)?,
         };
         let ranking = match ranking {
             Some(a) => Some(a),
@@ -328,14 +327,18 @@ impl MainBudget {
 }
 
 pub(super) fn positive_setting(name: &str, default: usize) -> Result<usize> {
-    match std::env::var_os(name) {
-        None => Ok(default),
-        Some(s) => s
-            .to_str()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .ok_or_else(|| inference_error(format!("{name} must be a positive integer"))),
-    }
+    Ok(optional_positive_setting(name)?.unwrap_or(default))
+}
+
+pub(super) fn optional_positive_setting(name: &str) -> Result<Option<usize>> {
+    std::env::var_os(name)
+        .map(|s| {
+            s.to_str()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| inference_error(format!("{name} must be a positive integer")))
+        })
+        .transpose()
 }
 
 fn recompute_from_env() -> Result<RecomputeOptions> {
@@ -375,23 +378,11 @@ pub(super) fn bind_model(
     selected: &str,
     dimension: usize,
 ) -> Result<()> {
-    if dimension == 0 {
-        return Err(inference_error("embedding dimension must be positive"));
-    }
-    const CUSTOM: &str = "MEMORYH_EMBED_SPACE_";
-    let known = [MPS_MARKER, FP16_MARKER, Q8_MARKER, MODEL_MARKER];
+    adapters::validate_space(selected, dimension)?;
     let custom;
-    let selected = if known.contains(&selected) {
+    let selected = if BUILTIN.contains(&selected) {
         selected
     } else {
-        if selected.is_empty()
-            || selected.len() > 160
-            || !selected
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
-            return Err(inference_error("invalid embedding space marker"));
-        }
         custom = format!("{CUSTOM}{selected}");
         &custom
     };
@@ -407,7 +398,7 @@ pub(super) fn bind_model(
         }
     }
     let fp16 = matches!(selected, MPS_MARKER | FP16_MARKER);
-    for marker in [MPS_MARKER, FP16_MARKER, Q8_MARKER, MODEL_MARKER] {
+    for marker in BUILTIN {
         if fp16 && matches!(marker, MPS_MARKER | FP16_MARKER) {
             continue;
         }
@@ -429,8 +420,8 @@ pub(super) fn bind_model(
         .retrieval
         .dimension
         .is_some_and(|d| d != dimension)
-        || path.join("QWEN3_EMBEDDING_06B_INT8_V1").try_exists()?
-        || path.join("QWEN3_EMBEDDING_06B_MPS_FP16_V1").try_exists()?
+        || path.join(LEGACY[0]).try_exists()?
+        || path.join(LEGACY[1]).try_exists()?
         || (store.revision() > 0 && !marker.is_file())
     {
         return Err(inference_error(

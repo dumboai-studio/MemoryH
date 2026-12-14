@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use super::format::encode_batch_with_storage;
-use super::{CompactionScope, CompactionStats, Locations, RecordReader, Store};
+use super::{CompactionOptions, CompactionStats, Locations, RecordReader, Store};
 use crate::{Error, Mutation, Query, Record, Result, SearchMethod, SearchOptions, VectorStorage};
 
 const MAX_REQUESTS: usize = 64;
@@ -68,6 +68,7 @@ struct Queue {
 struct Request {
     prepared: Vec<Option<crate::retrieval::PreparedText>>,
     payload: Vec<u8>,
+    unchanged_since: Option<u64>,
     reply: mpsc::Sender<Reply>,
 }
 
@@ -96,20 +97,20 @@ impl SharedStore {
     }
 
     pub fn compact_sealed_vectors(&self, keep_recent_fp32: usize) -> Result<CompactionStats> {
-        self.compact(CompactionScope::Sealed { keep_recent_fp32 })
+        self.compact_vectors_with(CompactionOptions::sealed(keep_recent_fp32))
     }
 
     pub fn compact_vectors(&self) -> Result<CompactionStats> {
-        self.compact(CompactionScope::All)
+        self.compact_vectors_with(CompactionOptions::ALL)
     }
 
-    fn compact(&self, scope: CompactionScope) -> Result<CompactionStats> {
+    pub fn compact_vectors_with(&self, options: CompactionOptions) -> Result<CompactionStats> {
         let mut store = self.inner.store.lock().unwrap();
         self.publish_pending(&mut store)?;
         // Rotation and staging leave every published offset valid. Drain
         // in-flight reads only if and when a segment is about to be replaced.
         let mut layout = None;
-        let result = store.compact(scope, || {
+        let result = store.compact(options, || {
             layout = Some(self.inner.layout.write().unwrap());
         });
         // Rotation can move the journal end even when no FP32 row changed.
@@ -130,6 +131,12 @@ impl SharedStore {
         self.submit(mutations, None)
     }
 
+    /// In addition to ordinary version checks, reject a batch if any of
+    /// its keys changed after the supplied snapshot, including retractions.
+    pub fn apply_if_unchanged(&self, mutations: &[Mutation], since: u64) -> Result<u64> {
+        self.submit_prepared(mutations, None, Vec::new(), Some(since))
+    }
+
     pub fn apply_with_embeddings(
         &self,
         mutations: &[Mutation],
@@ -139,7 +146,7 @@ impl SharedStore {
     }
 
     fn submit(&self, mutations: &[Mutation], embeddings: Option<&[Option<&[f32]>]>) -> Result<u64> {
-        self.submit_prepared(mutations, embeddings, Vec::new())
+        self.submit_prepared(mutations, embeddings, Vec::new(), None)
     }
 
     pub(crate) fn submit_prepared(
@@ -147,11 +154,21 @@ impl SharedStore {
         mutations: &[Mutation],
         embeddings: Option<&[Option<&[f32]>]>,
         prepared: Vec<Option<crate::retrieval::PreparedText>>,
+        unchanged_since: Option<u64>,
     ) -> Result<u64> {
         // The commit leader assigns the revision in FIFO order.
         let payload = encode_batch_with_storage(mutations, embeddings, self.inner.vector_storage)?;
         if mutations.is_empty() {
-            return self.read(|store| Ok(store.revision()));
+            return self.read(|store| {
+                if let Some(since) = unchanged_since
+                    && since > store.revision()
+                {
+                    return Err(Error::Conflict(
+                        "write snapshot is ahead of this store".into(),
+                    ));
+                }
+                Ok(store.revision())
+            });
         }
         let prepared = if prepared.is_empty() {
             crate::retrieval::PreparedText::batch(mutations)
@@ -163,6 +180,7 @@ impl SharedStore {
             let mut queue = self.inner.queue.lock().unwrap();
             queue.pending.push_back(Request {
                 payload,
+                unchanged_since,
                 reply,
                 prepared,
             });
@@ -193,7 +211,7 @@ impl SharedStore {
         let result = frames.try_for_each(|frame| {
             let (mut bytes, mut text) = frame?;
             let mut store = self.inner.store.lock().unwrap();
-            let result = store.append_prepared(&mut bytes, false, &mut text.iter_mut());
+            let result = store.append_prepared(&mut bytes, false, &mut text.iter_mut(), None);
             if store.recovery_required {
                 *self.inner.committed.write().unwrap() = None;
             }
@@ -268,7 +286,13 @@ impl SharedStore {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
-        self.pin_layout().get(key)
+        self.get_with_revision(key).map(|(_, record)| record)
+    }
+
+    /// Return the snapshot revision and the head at that revision together.
+    /// An absent head can be guarded with `apply_if_unchanged` as well.
+    pub fn get_with_revision(&self, key: &str) -> Result<(u64, Option<Record>)> {
+        self.pin_layout().get_with_revision(key)
     }
 
     pub fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
@@ -291,10 +315,36 @@ impl SharedStore {
         method: SearchMethod,
         filter: &crate::MemoryFilter,
     ) -> Result<Vec<Record>> {
-        let ids = self
-            .retrieval_snapshot()?
-            .retrieve_ids(queries, options, method, filter)?;
-        self.recalled_records(&ids)
+        self.retrieve_with_tagged_context(queries, options, method, filter, Default::default())
+            .map(|(records, _)| records)
+    }
+
+    /// Return ranked matches and the newest active records for each (tag, limit)
+    /// from the same committed index. Both sets obey the full filter. The
+    /// second set omits IDs already ranked or selected for an earlier tag.
+    pub fn retrieve_with_tagged_context(
+        &self,
+        queries: &[Query<'_>],
+        options: &SearchOptions,
+        method: SearchMethod,
+        filter: &crate::MemoryFilter,
+        context: crate::TaggedContext<'_>,
+    ) -> Result<(Vec<Record>, Vec<Record>)> {
+        let mut snapshot = self.retrieval_snapshot()?;
+        if let Some(tag) = context.exclude_tag {
+            crate::retrieval::RetrievalIndex::exclude_tag(&mut snapshot, tag);
+        }
+        let mut ids = snapshot.retrieve_ids(queries, options, method, filter)?;
+        let ranked = ids.len();
+        let extra = snapshot.recent_tagged(filter, context.recent, ids.iter().map(String::as_str));
+        drop(snapshot);
+        if extra.is_empty() {
+            return Ok((self.recalled_records(&ids)?, Vec::new()));
+        }
+        ids.extend(extra);
+        let mut records = self.recalled_records(&ids)?;
+        let context = records.split_off(ranked);
+        Ok((records, context))
     }
 
     pub(crate) fn retrieval_snapshot(&self) -> Result<Arc<crate::retrieval::RetrievalIndex>> {
@@ -389,7 +439,13 @@ impl SharedStore {
         self.read(|store| store.get_at(key, revision))
     }
     pub fn history(&self, key: &str) -> Result<Vec<crate::Version>> {
-        self.read(|store| Ok(store.history(key)?.to_vec()))
+        self.history_with_revision(key)
+            .map(|(_, versions)| versions)
+    }
+
+    /// Read the directory revision and key history at one commit boundary.
+    pub fn history_with_revision(&self, key: &str) -> Result<(u64, Vec<crate::Version>)> {
+        self.read(|store| Ok((store.revision(), store.history(key)?.to_vec())))
     }
 
     pub fn data_syncs(&self) -> Result<u64> {
@@ -405,20 +461,25 @@ pub(crate) struct Layout<'a> {
 }
 
 impl Layout<'_> {
-    fn get(&self, key: &str) -> Result<Option<Record>> {
-        let (heads, locations) = {
+    fn get_with_revision(&self, key: &str) -> Result<(u64, Option<Record>)> {
+        let (revision, heads, locations) = {
             let committed = self.shared.committed.read().unwrap();
             let snapshot = committed.as_ref().ok_or(Error::RecoveryRequired)?;
-            (snapshot.heads.clone(), snapshot.locations.clone())
+            (
+                snapshot.revision,
+                snapshot.heads.clone(),
+                snapshot.locations.clone(),
+            )
         };
-        heads
+        let record = heads
             .get(key)
             .map(|id| {
                 self.shared
                     .reader
                     .load(id, locations.get(id).expect("indexed head"))
             })
-            .transpose()
+            .transpose()?;
+        Ok((revision, record))
     }
 
     pub(crate) fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
@@ -475,6 +536,7 @@ fn commit_group(store: &mut Store, group: Vec<Request>, publish: impl FnOnce(&St
             &mut request.payload,
             false,
             &mut request.prepared.iter_mut(),
+            request.unchanged_since,
         );
         replies.push((request.reply, result));
     }
@@ -549,13 +611,22 @@ mod tests {
     }
 
     fn run_group(store: &mut Store, batches: &[&[Mutation]]) -> Vec<Result<u64>> {
+        run_guarded_group(store, batches, &[])
+    }
+
+    fn run_guarded_group(
+        store: &mut Store,
+        batches: &[&[Mutation]],
+        guards: &[Option<u64>],
+    ) -> Vec<Result<u64>> {
         let mut group = Vec::new();
         let mut receivers = Vec::new();
-        for batch in batches {
+        for (i, batch) in batches.iter().enumerate() {
             let (reply, receiver) = mpsc::channel();
             group.push(Request {
                 payload: encode_batch(batch, None).unwrap(),
                 prepared: Vec::new(),
+                unchanged_since: guards.get(i).copied().flatten(),
                 reply,
             });
             receivers.push(receiver);
@@ -568,6 +639,54 @@ mod tests {
                 Reply::Lead => unreachable!(),
             })
             .collect()
+    }
+
+    #[test]
+    fn guarded_group_observes_unpublished_retractions_and_sealed_tombstones() -> Result<()> {
+        let dir = tempdir()?;
+        let options = Options {
+            segment_bytes: 64,
+            ..Default::default()
+        };
+        let mut store = Store::open(dir.path(), options.clone())?;
+        let changes = run_guarded_group(
+            &mut store,
+            &[
+                &[put("v1", "k")],
+                &[Mutation::Retract {
+                    key: "k".into(),
+                    expected_id: "v1".into(),
+                }],
+                &[put("side", "side"), put("v2", "k")],
+                &[put("other", "other")],
+            ],
+            &[None, None, Some(0), Some(0)],
+        );
+        assert!(matches!(
+            changes.as_slice(),
+            [Ok(1), Ok(2), Err(Error::Conflict(_)), Ok(3)]
+        ));
+        assert!(store.get("side")?.is_none());
+        drop(store);
+        let db = Store::open(dir.path(), options)?.into_shared();
+        let (revision, record) = db.get_with_revision("k")?;
+        assert!(record.is_none());
+        assert_eq!(revision, 3);
+        assert!(matches!(
+            db.apply_if_unchanged(&[put("v2", "k")], 1),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            db.apply_if_unchanged(&[put("v2", "k")], 4),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            db.apply_if_unchanged(&[], 4),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(db.apply_if_unchanged(&[], 3)?, 3);
+        assert_eq!(db.apply_if_unchanged(&[put("v2", "k")], 2)?, 4);
+        Ok(())
     }
 
     #[cfg(feature = "engine")]

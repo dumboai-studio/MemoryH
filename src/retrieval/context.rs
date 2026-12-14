@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{SEGMENTER, normalized_text, tokenize};
 
 pub(super) const MAX_DISTANCE: u64 = 16;
-const WINDOW: usize = 8;
+pub(super) const WINDOW: usize = 8;
 pub(super) const LIMIT: usize = 12;
 
 pub(crate) struct ParsedTurn<'a> {
@@ -16,7 +16,7 @@ pub(crate) struct ParsedTurn<'a> {
 }
 
 pub(crate) fn parse_turn(key: &str) -> Option<ParsedTurn<'_>> {
-    if key.starts_with("__derived__/") {
+    if key.starts_with(crate::DERIVED_KEY_PREFIX) {
         return None;
     }
     [":", "_c"].into_iter().find_map(|separator| {
@@ -258,12 +258,20 @@ impl SessionAnchors {
     }
 
     pub(crate) fn context(&self, key: &str) -> Vec<String> {
+        self.context_excluding(key, |_| false)
+    }
+
+    pub(super) fn context_excluding(
+        &self,
+        key: &str,
+        excluded: impl Fn(u64) -> bool,
+    ) -> Vec<String> {
         let Some((session, n, _)) = turn(key) else {
             return Vec::new();
         };
         self.0
             .get(session)
-            .map_or_else(Vec::new, |rows| preceding(rows, n))
+            .map_or_else(Vec::new, |rows| preceding(rows, n, excluded))
     }
 
     pub(crate) fn set(&mut self, key: &str, doc: u64, entry: Option<Vec<String>>) {
@@ -288,42 +296,42 @@ impl SessionAnchors {
             }
         }
     }
-
-    fn affected(&self, session: &str, n: u64) -> Vec<(u64, Vec<String>)> {
-        self.0
-            .get(session)
-            .into_iter()
-            .flat_map(|rows| {
-                rows.range((n, 0)..)
-                    .take_while(move |((seq, _), _)| seq.saturating_sub(n) <= MAX_DISTANCE)
-                    .map(|((seq, doc), _)| (*doc, preceding(rows, *seq)))
-            })
-            .collect()
-    }
 }
 
-// The immutable record and the store's bound model fix the rest of the
-// encoding input. Persist a stable length + CRC of the variable header.
-pub(super) fn signature(names: &[String]) -> u64 {
-    let mut hash = crc32fast::Hasher::new();
-    let mut length = 0u64;
-    for name in names {
-        length += name.len() as u64;
-        hash.update(&(name.len() as u64).to_le_bytes());
+// The immutable version fixes the body, role and day. The model binding
+// fixes the encoder. Compare the remaining *rendered* input, irrespective
+// of which producers supplied it. Empty is common and needs no hashing.
+pub(crate) type Signature = [u8; 32];
+
+pub(super) fn signature(names: &[String]) -> Signature {
+    use sha2::{Digest, Sha256};
+    if names.is_empty() {
+        return [0; 32];
+    }
+    let mut hash = Sha256::new();
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            hash.update(b", ");
+        }
         hash.update(name.as_bytes());
     }
-    (length << 32) | u64::from(hash.finalize())
+    hash.finalize().into()
 }
 
-fn preceding(rows: &Session, n: u64) -> Vec<String> {
-    let mut result = Vec::new();
-    for (_, row) in rows
-        .range((n.saturating_sub(MAX_DISTANCE), 0)..(n, 0))
+fn producers(rows: &Session, n: u64) -> impl Iterator<Item = (u64, &[String])> {
+    rows.range((n.saturating_sub(MAX_DISTANCE), 0)..(n, 0))
         .rev()
-        .filter(|(_, row)| !row.is_empty())
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(&(_, doc), names)| (doc, names.as_slice()))
+}
+
+fn preceding(rows: &Session, n: u64, excluded: impl Fn(u64) -> bool) -> Vec<String> {
+    let mut result = Vec::new();
+    for (_, row) in producers(rows, n)
+        .filter(|(doc, _)| !excluded(*doc))
         .take(WINDOW)
     {
-        for name in row.iter() {
+        for name in row {
             if !result.contains(name) {
                 result.push(name.clone());
             }
@@ -345,23 +353,36 @@ pub(crate) struct ContextIndex {
 }
 
 impl ContextIndex {
+    // Make each edit visible to later writes in this transaction, but
+    // rebuild the derived postings and vector inputs only at publication.
     pub(super) fn set(
         &mut self,
         key: &str,
         doc: u64,
         entry: Option<Vec<String>>,
-    ) -> Vec<(u64, Vec<String>)> {
+        affected: &mut BTreeSet<u64>,
+    ) {
         let Some((session, n, _)) = turn(key) else {
-            return Vec::new();
+            return;
         };
+        let producer = entry.as_ref().is_some_and(|names| !names.is_empty());
+        let propagate = producer || self.producers.has(doc);
         self.turns.set(doc, entry.is_some());
-        self.producers
-            .set(doc, entry.as_ref().is_some_and(|names| !names.is_empty()));
-        if entry.is_none() {
+        self.producers.set(doc, producer);
+        if entry.is_some() {
+            affected.insert(doc);
+        } else {
+            affected.remove(&doc);
             self.clear(doc);
         }
         self.sessions.set(key, doc, entry);
-        self.sessions.affected(session, n)
+        if propagate {
+            affected.extend(
+                self.sessions
+                    .docs_in_window(session, n, n.saturating_add(MAX_DISTANCE))
+                    .filter_map(|(turn, id)| (turn > n).then_some(id)),
+            );
+        }
     }
 
     fn clear(&mut self, doc: u64) {

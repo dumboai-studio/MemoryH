@@ -2,6 +2,30 @@ use super::*;
 use crate::Memory;
 use std::collections::BTreeSet;
 
+#[test]
+fn question_cutoffs_are_complete_calendar_dates_but_sources_can_have_suffixes() {
+    let leap = parse_question_date("2000-02-29").unwrap();
+    assert_eq!(session_date("2000/02/29 Tuesday"), Some(leap));
+    assert_eq!(session_date("2000-02-29T15:00:00Z"), Some(leap));
+    for malformed in [
+        "1900-02-29",
+        "2000-02-30",
+        "2000-00-01",
+        "2000-01-00",
+        "2000-01-01Tnot-a-time",
+        "2000-01-01T00:00:00Z",
+        "2000-01-01 through 2000-05-01",
+        "2000-+1-+1",
+        "2000/01/01",
+        "2000-1-01",
+        " 2000-01-01",
+        "2000-01-01 ",
+        "2000年1月1日",
+    ] {
+        assert_eq!(parse_question_date(malformed), None, "{malformed:?}");
+    }
+}
+
 fn originals(keys: &[&str]) -> Vec<Record> {
     keys.iter()
         .map(|key| Record {
@@ -129,20 +153,22 @@ fn lookup_restores_live_bridge_ids_only_in_unrelated_tail_slots() {
     let scores = [8., 0., -1., -2., -3., -4., -5.];
     let aspects = [vec![-1., -1., 2., -1., -1., -1., -1.]];
     let mut order = vec![0, 1, 2, 5, 3, 4, 6];
-    let extra = lookup_bridges(&mut order, &records, &heads, &scores, &aspects, 6);
+    let head = |k: &str| heads.get(k);
+    let extra = lookup_bridges(&mut order, &records, head, &scores, &aspects, 6);
     assert_eq!(extra, ["corrected-version"]);
     assert_eq!(&order[..6], &[0, 1, 2, 5, 7, 6]);
     order.sort_unstable();
     assert_eq!(order, (0..8).collect::<Vec<_>>());
 
     let mut smaller = vec![0, 1, 2, 5, 3, 4, 6];
-    assert!(lookup_bridges(&mut smaller, &records, &heads, &scores, &aspects, 4).is_empty());
+    assert!(lookup_bridges(&mut smaller, &records, head, &scores, &aspects, 4).is_empty());
     assert_eq!(smaller, [0, 1, 2, 5, 3, 4, 6]); // all slots protected
     let mut no_anchor = scores;
     no_anchor[0] = 0.;
-    assert!(lookup_bridges(&mut smaller, &records, &heads, &no_anchor, &aspects, 6).is_empty());
+    assert!(lookup_bridges(&mut smaller, &records, head, &no_anchor, &aspects, 6).is_empty());
     heads.remove("D43:2"); // retracted turn must not be synthesized
-    assert!(lookup_bridges(&mut smaller, &records, &heads, &scores, &aspects, 6).is_empty());
+    let head = |k: &str| heads.get(k);
+    assert!(lookup_bridges(&mut smaller, &records, head, &scores, &aspects, 6).is_empty());
     assert_eq!(smaller, [0, 1, 2, 5, 3, 6, 4]);
 }
 

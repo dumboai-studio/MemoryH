@@ -7,6 +7,45 @@ use serde_json::Value;
 use tempfile::tempdir;
 
 #[test]
+fn original_writers_reject_reserved_keys_before_committing_any_part_of_a_batch() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path(), Options::default()).unwrap();
+    let key = "__derived__/note";
+    let ops = [
+        Mutation::Put(memory("normal", "note", "ok")),
+        Mutation::Put(memory("internal", key, "invalid")),
+    ];
+    let reserved = |r: memoryh::Result<u64>| {
+        assert!(
+            matches!(r,Err(Error::Conflict(ref msg)) if msg.contains("reserved derived-view key")),
+            "{r:?}"
+        );
+    };
+    reserved(store.apply(&ops));
+    reserved(store.apply_with_embeddings(&ops, &[Some(&[1., 0.]), Some(&[1., 0.])]));
+    let shared = store.into_shared();
+    reserved(shared.apply(&ops));
+    reserved(shared.apply_if_unchanged(&ops, 0));
+    reserved(shared.apply_with_embeddings(&ops, &[Some(&[1., 0.]), Some(&[1., 0.])]));
+    reserved(shared.apply(&[Mutation::Replace {
+        expected_id: "v".into(),
+        memory: memory("next", key, "invalid"),
+    }]));
+    reserved(shared.apply(&[Mutation::Retract {
+        key: key.into(),
+        expected_id: "v".into(),
+    }]));
+    assert_eq!(shared.revision().unwrap(), 0);
+    assert!(shared.get("note").unwrap().is_none());
+    assert_eq!(
+        shared
+            .apply(&[Mutation::Put(memory("ok", "__derived__-user", "allowed"))])
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn retrieval_tracks_committed_heads_and_rebuilds_vectors_on_reopen() {
     let dir = tempdir().unwrap();
     let whole = Query {
@@ -168,6 +207,43 @@ fn historical_reads_survive_replacement_retraction_and_reopen() {
     let restored = memory("m4", &old.key, "黑咖啡");
     store.apply(&[Mutation::Put(restored.clone())]).unwrap();
     assert_eq!(store.get(&old.key).unwrap().unwrap().memory, restored);
+}
+
+#[test]
+fn borrowed_history_survives_cache_growth_and_refreshes_after_a_write() -> memoryh::Result<()> {
+    let dir = tempdir()?;
+    let options = Options {
+        segment_bytes: 64,
+        ..Default::default()
+    };
+    let mut store = Store::open(dir.path(), options.clone())?;
+    let batch: Vec<_> = (0..64)
+        .map(|n| Mutation::Put(memory(&format!("v{n}"), &format!("key{n}"), "original")))
+        .collect();
+    store.apply(&batch)?;
+    // Rotate so the history combines sealed and active versions.
+    store.apply(&[Mutation::Replace {
+        expected_id: "v0".into(),
+        memory: memory("updated", "key0", "new"),
+    }])?;
+    let first = store.history("key0")?;
+    for n in 1..batch.len() {
+        assert_eq!(store.history(&format!("key{n}"))?.len(), 1);
+    }
+    assert!(std::ptr::eq(first, store.history("key0")?));
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].id.as_deref(), Some("v0"));
+    assert_eq!(first[1].id.as_deref(), Some("updated"));
+    store.apply(&[Mutation::Retract {
+        key: "key0".into(),
+        expected_id: "updated".into(),
+    }])?;
+    let versions = store.history("key0")?.to_vec();
+    assert_eq!(versions.len(), 3);
+    assert!(versions[2].id.is_none());
+    drop(store);
+    assert_eq!(Store::open(dir.path(), options)?.history("key0")?, versions);
+    Ok(())
 }
 
 #[test]
@@ -733,7 +809,7 @@ fn scoped_turns_survive_compaction_archival_and_wal_recovery() {
             namespace: Some(ns.into()),
             session_id: Some("same".into()),
             turn_index: Some(n),
-            tags: vec![if n % 2 == 0 {
+            tags: vec![if n.is_multiple_of(2) {
                 "even".into()
             } else {
                 "odd".into()
@@ -833,12 +909,12 @@ fn scoped_turns_survive_compaction_archival_and_wal_recovery() {
     };
     verify(&mut store);
     drop(store);
-    assert!(dir.join(".memoryh-compaction-v7").is_file());
+    assert!(dir.join(".memoryh-compaction-v14").is_file());
     let mut reopened = Store::open(dir, options.clone()).unwrap();
     verify(&mut reopened);
     assert!(reopened.archive_retired_segments(0).unwrap() >= 2);
     drop(reopened);
-    fs::write(dir.join(".memoryh-compaction-v7"), b"invalid manifest").unwrap();
+    fs::write(dir.join(".memoryh-compaction-v14"), b"invalid manifest").unwrap();
     let mut recovered = Store::open(dir, options).unwrap();
     verify(&mut recovered);
     assert!(matches!(
@@ -880,4 +956,141 @@ fn decoded_cache_includes_heap_allocations_owned_by_metadata() -> memoryh::Resul
     assert_eq!(store.cache_stats().bytes, 0);
     assert_eq!(store.cache_stats().disk_reads, 4);
     Ok(())
+}
+
+#[test]
+fn model_bound_directories_reject_vectorless_writes_atomically_in_both_store_handles() {
+    let dir = tempdir().unwrap();
+    // A legacy directory may have both unembedded and embedded originals.
+    let mut store = Store::open(dir.path(), Options::default()).unwrap();
+    store
+        .apply(&[Mutation::Put(memory("old", "legacy", "original"))])
+        .unwrap();
+    let first = Mutation::Put(memory("a", "project.demo.recipe", "cappuccino"));
+    store
+        .apply_with_embeddings(&[first], &[Some(&[1., 0.])])
+        .unwrap();
+    drop(store);
+    fs::write(dir.path().join("MEMORYH_EMBED_SPACE_test-v1"), []).unwrap();
+    let mut store = Store::open(dir.path(), Options::default()).unwrap();
+    assert!(store.has_embedding_space());
+    assert_eq!(
+        store.get("legacy").unwrap().unwrap().memory.body,
+        "original"
+    );
+    let edit = Mutation::Replace {
+        expected_id: "a".into(),
+        memory: memory("b", "project.demo.recipe", "latte"),
+    };
+    let other = Mutation::Put(memory("c", "notes.c", "chocolate"));
+    assert!(matches!(
+        store.apply(std::slice::from_ref(&edit)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(store.revision(), 2);
+    let shared = store.into_shared();
+    assert!(matches!(
+        shared.apply_with_embeddings(&[other, edit.clone()], &[Some(&[0., 1.]), None]),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(shared.revision().unwrap(), 2);
+    assert!(shared.get("notes.c").unwrap().is_none());
+    assert_eq!(
+        shared
+            .get("project.demo.recipe")
+            .unwrap()
+            .unwrap()
+            .memory
+            .id,
+        "a"
+    );
+    assert_eq!(
+        shared
+            .apply_with_embeddings(&[edit], &[Some(&[0., 1.])])
+            .unwrap(),
+        3
+    );
+    drop(shared);
+    let mut reopened = Store::open(dir.path(), Options::default()).unwrap();
+    assert_eq!(
+        reopened
+            .get("project.demo.recipe")
+            .unwrap()
+            .unwrap()
+            .memory
+            .id,
+        "b"
+    );
+    assert_eq!(reopened.history("project.demo.recipe").unwrap().len(), 2);
+}
+
+#[test]
+fn inherited_terms_survive_an_empty_visible_body_vocabulary() -> memoryh::Result<()> {
+    use memoryh::{MemoryFilter, MemoryMeta};
+    let dir = tempdir()?;
+    let open = || {
+        Store::open(
+            dir.path(),
+            Options {
+                segment_bytes: 64,
+                ..Default::default()
+            },
+        )
+    };
+    let row = |id, body, tags: &[&str]| {
+        Mutation::Put(memory(id, id, body).with_metadata(MemoryMeta {
+            entities: if id == "D:0" {
+                vec!["Barbara".into()]
+            } else {
+                vec![]
+            },
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }))
+    };
+    let check = |db: &mut Store| -> memoryh::Result<()> {
+        for (tag, expected) in [
+            (None, vec!["D:1"]),
+            (Some("chat"), vec!["D:1"]),
+            (Some("answer"), vec![]),
+        ] {
+            let hits = db.retrieve_filtered(
+                &[Query {
+                    text: "Barbara",
+                    embedding: None,
+                }],
+                &SearchOptions::default(),
+                SearchMethod::Keywords,
+                &MemoryFilter {
+                    tags: tag.into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(
+                hits.iter()
+                    .map(|r| r.memory.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "tag={tag:?}"
+            );
+        }
+        Ok(())
+    };
+    let mut db = open()?;
+    db.apply(&[
+        row("D:0", "📅", &["chat"]),
+        row("D:1", "👍", &["chat", "answer"]),
+    ])?;
+    check(&mut db)?;
+    db.apply(&[row("out", "orange", &[])])?;
+    check(&mut db)?;
+    db.apply(&[row("in", "apple", &["chat"])])?;
+    check(&mut db)?;
+    db.apply(&[Mutation::Retract {
+        key: "in".into(),
+        expected_id: "in".into(),
+    }])?;
+    check(&mut db)?;
+    drop(db);
+    check(&mut open()?)
 }

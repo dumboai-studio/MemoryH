@@ -4,11 +4,383 @@ use super::*;
 
 thread_local! {
     pub(super) static KEY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FROZEN_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 mod context_tests {
     use super::*;
     use crate::{Memory, Mutation, Options, Store};
+
+    #[test]
+    fn encoding_preserves_alternatives_and_both_limits() {
+        let mut rows = context::SessionAnchors::default();
+        let key = "chat:16";
+        assert!(rows.context(key).is_empty());
+        rows.set("chat:0", 0, Some(vec!["old".into()]));
+        assert_eq!(rows.context(key), ["old"]);
+        rows.set("chat:1", 1, Some(vec!["old".into()]));
+        assert_eq!(rows.context_excluding(key, |id| id == 1), ["old"]);
+        for n in 8..=15 {
+            rows.set(&format!("chat:{n}"), n, Some(vec![format!("entity{n}")]));
+        }
+        assert_eq!(
+            rows.context(key),
+            (8..=15)
+                .rev()
+                .map(|n| format!("entity{n}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            rows.context_excluding(key, |id| id == 8).last().unwrap(),
+            "old"
+        );
+        let names: Vec<_> = (0..12).map(|i| format!("name{i}")).collect();
+        rows.set("chat:15", 15, Some(names.clone()));
+        assert_eq!(rows.context(key), names);
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn changed_inputs_are_rebuilt_from_original_fingerprints() -> Result<()> {
+        use crate::{MemoryMeta, VectorStorage};
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            Store::open(
+                dir.path(),
+                Options::default().with_vector_storage(VectorStorage::CompactSq8),
+            )
+        };
+        let mut store = open()?;
+        let put = |key: &str, body: &str| {
+            Mutation::Put(Memory {
+                id: key.into(),
+                key: key.into(),
+                body: body.into(),
+                ..Default::default()
+            })
+        };
+        let retract = |key: &str| Mutation::Retract {
+            key: key.into(),
+            expected_id: key.into(),
+        };
+        let away = |key: &str| Mutation::Replace {
+            expected_id: key.into(),
+            memory: Memory {
+                key: key.into(),
+                id: format!("moved-{key}"),
+                body: "I met Barbara".into(),
+                ..Default::default()
+            }
+            .with_metadata(MemoryMeta {
+                namespace: Some("team".into()),
+                ..Default::default()
+            }),
+        };
+        // All producers are new to this transaction. A loses its only
+        // original source, B has a duplicate at encoding, C loses both,
+        // and D's input is fully restored before commit.
+        let ops = [
+            put("A:1", "I met Barbara"),
+            put("A:2", "she runs a bakery"),
+            put("A:0", "I met Barbara"),
+            away("A:1"),
+            retract("A:0"),
+            put("B:1", "I met Barbara"),
+            put("B:0", "I met Barbara"),
+            put("B:2", "she runs a bakery"),
+            retract("B:0"),
+            away("B:1"),
+            put("C:1", "I met Barbara"),
+            put("C:0", "I met Barbara"),
+            put("C:2", "she runs a bakery"),
+            away("C:1"),
+            away("C:0"),
+            put("D:1", "I met Barbara"),
+            put("D:2", "she runs a bakery"),
+            away("D:1"),
+            put("D:0", "I met Barbara"),
+        ];
+        let vectors: Vec<_> = ops
+            .iter()
+            .map(|op| match op {
+                Mutation::Retract { .. } => None,
+                _ => Some(&[1., 0.][..]),
+            })
+            .collect();
+        store.apply_with_embeddings(&ops, &vectors)?;
+        let check = |db: &Store| {
+            let index = &db.index.retrieval;
+            let ids: Vec<_> = index.changes.keys().map(|n| &index.names[n]).collect();
+            // The named C:1 also acquired a predecessor when C:0 moved.
+            assert_eq!(ids, ["A:2", "B:2", "C:2", "moved-C:1"]);
+            for (namespace, expected) in [
+                (None, vec!["A:2", "B:2", "C:2"]),
+                (Some("team"), vec!["moved-C:1"]),
+            ] {
+                let mut query = crate::engine::QueryContext::default();
+                query.filter.namespace = namespace.map(str::to_owned);
+                let view = index.for_query(&query, None);
+                assert_eq!(
+                    view.scoped_rows
+                        .iter()
+                        .map(|(n, _)| &index.names[n])
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        };
+        check(&store);
+        // No changed-row state is stored in the checkpoint. Reopening must
+        // reproduce the set even when the transient bitmap was discarded.
+        Arc::make_mut(&mut store.index.retrieval).changes.clear();
+        store.compact_vectors()?;
+        drop(store);
+        let path = crate::storage::checkpoint::path_for(dir.path(), 1);
+        let mut bytes = std::fs::read(&path)?;
+        for magic in [
+            b"MHIDX013",
+            b"MHIDX012",
+            b"MHIDX011",
+            b"MHIDX010",
+            b"MHIDX009",
+        ] {
+            bytes.last_chunk_mut::<8>().unwrap().copy_from_slice(magic);
+            std::fs::write(&path, &bytes)?;
+            check(&open()?);
+            assert!(std::fs::read(&path)?.ends_with(b"MHIDX014"));
+        }
+        check(&open()?);
+        Ok(())
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn changed_inputs_cover_replacements_and_reused_coordinates() -> Result<()> {
+        use crate::MemoryMeta;
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            Store::open(
+                dir.path(),
+                Options {
+                    segment_bytes: 32,
+                    ..Default::default()
+                },
+            )
+        };
+        let mut store = open()?;
+        let source = |key: &str, id: &str, session: &str, named: bool| {
+            Memory {
+                key: key.into(),
+                id: id.into(),
+                body: "source".into(),
+                ..Default::default()
+            }
+            .with_metadata(MemoryMeta {
+                session_id: Some(session.into()),
+                turn_index: Some(0),
+                namespace: named.then(|| "away".into()),
+                entities: vec![id.to_owned()],
+                ..Default::default()
+            })
+        };
+        let successor = |id: &str| {
+            Mutation::Put(Memory {
+                id: id.into(),
+                key: id.into(),
+                body: "she owns a bakery".into(),
+                ..Default::default()
+            })
+        };
+        let replace = |old: &str, memory| Mutation::Replace {
+            expected_id: old.into(),
+            memory,
+        };
+        let v = Some(&[1., 0.][..]);
+        store.apply_with_embeddings(
+            &[
+                Mutation::Put(source("a", "Alice", "A", false)),
+                successor("A:16"),
+                Mutation::Put(source("b", "Barbara", "B", false)),
+                successor("B:16"),
+            ],
+            &[v; 4],
+        )?;
+        // Same position and distance in both sessions. Only B still has
+        // the logical key that contributed at encoding, under a new ID.
+        store.apply(&[
+            Mutation::Retract {
+                key: "a".into(),
+                expected_id: "Alice".into(),
+            },
+            Mutation::Put(source("other", "Lorraine", "A", false)),
+            replace("Barbara", source("b", "Carol", "B", false)),
+        ])?;
+        // Force a merged prefix. Both the original source at the
+        // maximum distance and the replacement change the current input.
+        for i in 3..=36 {
+            store.apply(&[successor(&format!("tail-{i}"))])?;
+        }
+        drop(store);
+        assert!(dir.path().join(".memoryh-compaction-v14").is_file());
+        let mut store = open()?;
+        store.apply(&[
+            replace("Lorraine", source("other", "moved-a", "A", true)),
+            replace("Carol", source("b", "moved-b", "B", true)),
+        ])?;
+        let check = |db: &Store| {
+            let index = &db.index.retrieval;
+            let ids: Vec<_> = index.changes.keys().map(|n| &index.names[n]).collect();
+            assert_eq!(ids, ["A:16", "B:16"]);
+        };
+        check(&store);
+        store.compact_vectors()?;
+        drop(store);
+        check(&open()?);
+        Ok(())
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn unrelated_checkpoint_does_not_probe_existing_changed_inputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let opts = Options::default().with_vector_storage(crate::VectorStorage::CompactSq8);
+        let mut store = Store::open(dir.path(), opts)?;
+        let memory = |id: &str, key: &str, body: &str| Memory {
+            id: id.into(),
+            key: key.into(),
+            body: body.into(),
+            ..Default::default()
+        };
+        store.apply_with_embeddings(
+            &[
+                Mutation::Put(memory("source", "D:1", "I met Barbara")),
+                Mutation::Put(memory("successor", "D:2", "she runs a bakery")),
+            ],
+            &[None, Some(&[1., 0.][..])],
+        )?;
+        store.apply(&[Mutation::Replace {
+            expected_id: "source".into(),
+            memory: memory("away", "D:1", "I met Barbara").with_metadata(crate::MemoryMeta {
+                namespace: Some("team".into()),
+                ..Default::default()
+            }),
+        }])?;
+        store.compact_vectors()?;
+        store.apply(&[Mutation::Put(memory("tail", "tail", "unrelated"))])?;
+        store.compact_vectors()?;
+        drop(store);
+
+        let mut probe = crate::storage::Index::for_checkpoints();
+        assert!(probe.resume_segment(dir.path(), 1));
+        assert_eq!(probe.retrieval.changes.get(&1).map(|c| c.row), Some(1));
+        FROZEN_LOOKUPS.set(0);
+        assert!(probe.resume_segment(dir.path(), 2));
+        assert_eq!(FROZEN_LOOKUPS.get(), 0);
+        assert_eq!(probe.retrieval.changes.get(&1).map(|c| c.row), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_header_fingerprint_rebuilds_from_the_wal() -> Result<()> {
+        for prior in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let opts = Options::default().with_vector_storage(crate::VectorStorage::CompactSq8);
+            let mut store = Store::open(dir.path(), opts.clone())?;
+            store.apply(&[put("a", "D:1", "Barbara")])?;
+            if prior {
+                store.compact_vectors()?;
+            }
+            store.apply_with_embeddings(&[put("b", "D:2", "bread")], &[Some(&[1., 0.][..])])?;
+            store.apply(&[Mutation::Retract {
+                key: "D:1".into(),
+                expected_id: "a".into(),
+            }])?;
+            store.compact_vectors()?;
+            drop(store);
+            let segment = if prior { 2 } else { 1 };
+            let path = crate::storage::checkpoint::path_for(dir.path(), segment);
+            let mut bytes = std::fs::read(&path)?;
+            let signature = context::signature(&["Barbara".into()]);
+            let at = bytes
+                .windows(signature.len())
+                .position(|v| v == signature)
+                .expect("input digest");
+            bytes[at] ^= 0x80;
+            std::fs::write(path, bytes)?;
+            let mut probe = crate::storage::Index::for_checkpoints();
+            if prior {
+                assert!(probe.resume_segment(dir.path(), 1));
+            }
+            assert!(!probe.resume_segment(dir.path(), segment));
+            let db = Store::open(dir.path(), opts)?;
+            assert_eq!(
+                db.index.retrieval.document("b").unwrap().context_signature,
+                signature
+            );
+            #[cfg(feature = "engine")]
+            assert_eq!(
+                db.index
+                    .retrieval
+                    .for_query(&Default::default(), None)
+                    .scoped_rows,
+                [(1, 1)]
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn only_legacy_empty_session_vectors_require_fresh_inputs() -> Result<()> {
+        use crate::storage::format::scoped_vector_frame;
+        let dir = tempfile::tempdir()?;
+        let open = || Store::open(dir.path(), Options::default());
+        let mut store = open()?;
+        for (key, legacy) in [(":1", true), (":01", false), ("_c1", true), ("_c01", false)] {
+            store.append_batch(&mut scoped_vector_frame(key, legacy)?, true)?;
+        }
+        let check = |store: &Store| {
+            let index = &store.index.retrieval;
+            assert!(index.has_legacy_context);
+            for ns in [None, Some("other"), Some("team")] {
+                let mut query = crate::engine::QueryContext::default();
+                query.filter.namespace = ns.map(str::to_owned);
+                let view = index.for_query(&query, None);
+                let ids: Vec<_> = view
+                    .scoped_rows
+                    .iter()
+                    .map(|(n, _)| &view.names[n])
+                    .collect();
+                if ns == Some("team") {
+                    assert_eq!(ids, [":1", "_c1"]);
+                } else {
+                    assert!(ids.is_empty());
+                }
+            }
+        };
+        check(&store);
+        assert_eq!(store.compact_vectors()?.compacted_vectors, 4);
+        drop(store);
+        let mut store = open()?;
+        check(&store);
+        for key in [":1", "_c1"] {
+            store.apply(&[Mutation::Retract {
+                key: key.into(),
+                expected_id: key.into(),
+            }])?;
+        }
+        let mut query = crate::engine::QueryContext::default();
+        query.filter.namespace = Some("team".into());
+        assert!(
+            store
+                .index
+                .retrieval
+                .for_query(&query, None)
+                .scoped_rows
+                .is_empty()
+        );
+        Ok(())
+    }
 
     #[test]
     fn sparse_context_filters_only_resolve_nearby_turns() {
@@ -60,10 +432,13 @@ mod context_tests {
         #[cfg(feature = "engine")]
         {
             KEY_LOOKUPS.set(0);
-            check(&index.for_query(&crate::engine::QueryContext {
-                as_of_ms: Some(1),
-                ..Default::default()
-            }));
+            check(&index.for_query(
+                &crate::engine::QueryContext {
+                    as_of_ms: Some(1),
+                    ..Default::default()
+                },
+                None,
+            ));
         }
     }
 
@@ -133,10 +508,13 @@ mod context_tests {
         #[cfg(feature = "engine")]
         {
             KEY_LOOKUPS.set(0);
-            check(&index.for_query(&crate::engine::QueryContext {
-                as_of_ms: Some(1),
-                ..Default::default()
-            }));
+            check(&index.for_query(
+                &crate::engine::QueryContext {
+                    as_of_ms: Some(1),
+                    ..Default::default()
+                },
+                None,
+            ));
         }
     }
 
@@ -186,7 +564,14 @@ mod context_tests {
         for n in [1, 21, 100, 301] {
             index.remove(&format!("D:{n}"));
         }
-        for offset in [-1, 1, 153, 318, 321] {
+        let index = Arc::new(index);
+        for (offset, exclude) in [-1, 1, 153, 318, 321].into_iter().flat_map(|offset| {
+            [None, Some("rare"), Some("common")].map(|exclude| (offset, exclude))
+        }) {
+            let mut masked = index.clone();
+            if let Some(tag) = exclude {
+                RetrievalIndex::exclude_tag(&mut masked, tag);
+            }
             for tags in [vec![], vec!["common"], vec!["rare"], vec!["common", "rare"]] {
                 for namespace in [None, Some("blue".to_owned())] {
                     let mut q = QueryContext {
@@ -199,7 +584,8 @@ mod context_tests {
                     };
                     q.session_dates
                         .insert("D:11".into(), day.next_day().unwrap());
-                    let view = index.for_query(&q);
+                    let view = index.for_query(&q, exclude);
+                    let prefiltered = masked.for_query(&q, None);
                     let mut expected = context::SessionAnchors::default();
                     let mut visible_keys = Vec::new();
                     let mut count = 0;
@@ -209,8 +595,10 @@ mod context_tests {
                             continue;
                         };
                         let visible = q.filter.matches(Some(meta))
+                            && !exclude.is_some_and(|tag| meta.tags.iter().any(|t| t == tag))
                             && q.visible_time(id, index.record_time(id));
                         assert_eq!(view.matches_filter(id, &q.filter), visible);
+                        assert_eq!(prefiltered.matches_filter(id, &q.filter), visible);
                         if let Some(row) = doc.vector {
                             let row = row - 1;
                             assert_eq!(
@@ -389,6 +777,44 @@ mod context_tests {
     }
 }
 
+#[test]
+fn tree_cache_reuses_only_the_same_layout_filter_and_snapshot() {
+    let mut index = RetrievalIndex::default();
+    for id in ["a", "b"] {
+        let key = format!("note.{id}");
+        index.insert(id, &key, "", Some(vec![1., 0.]));
+        index.set_facets(
+            id,
+            &key,
+            "",
+            Some(&crate::MemoryMeta {
+                tags: vec![id.to_owned()],
+                ..Default::default()
+            }),
+        );
+    }
+    let all = MemoryFilter::default();
+    let layout = TreeLayout::Prefixes(vec![vec![PrefixLeaf {
+        key_prefix: "note".into(),
+        label: "Notes".into(),
+    }]]);
+    let semantic = index.tree(&TreeLayout::Semantic, &all);
+    let notes = index.tree(&layout, &all);
+    assert!(!Arc::ptr_eq(&semantic, &notes));
+    assert_eq!(notes.route(&[1., 0.], 1)[0].ids, ["a", "b"]);
+    let filter = MemoryFilter {
+        tags: vec!["a".into()],
+        ..Default::default()
+    };
+    let scoped = index.tree(&layout, &filter);
+    assert_eq!(scoped.route(&[1., 0.], 1)[0].ids, ["a"]);
+    assert!(Arc::ptr_eq(&scoped, &index.tree(&layout, &filter)));
+    let pinned = index.clone();
+    index.remove("a");
+    assert!(index.tree(&layout, &filter).route(&[1., 0.], 1).is_empty());
+    assert!(Arc::ptr_eq(&scoped, &pinned.tree(&layout, &filter)));
+}
+
 #[cfg(test)]
 mod lexical_tests {
     use super::*;
@@ -408,7 +834,7 @@ mod lexical_tests {
         );
         let personal = |index: &RetrievalIndex| {
             index
-                .lexical_scores_matching("studio", 1, None, |n| index.user_turns.has(n))
+                .lexical_scores_matching("studio", 1, &index.user_corpus())
                 .unwrap()
                 .into_iter()
                 .map(|(id, _)| id.to_owned())
@@ -436,7 +862,120 @@ mod candidate_tests {
     use super::*;
 
     #[test]
-    fn stale_context_competes_by_relevance_without_displacing_the_sq8_boundary() -> Result<()> {
+    fn planned_keywords_refresh_a_probe_without_losing_its_vector_lane() -> Result<()> {
+        let mut index = RetrievalIndex::default();
+        index.insert("v", "v", "coffee", Some(vec![1., 0.]));
+        index.insert("a", "a", "bread", None);
+        index.insert("b", "b", "yeast", None);
+        index.insert("hidden", "hidden", "yeast", None);
+        index.set_facets(
+            "hidden",
+            "hidden",
+            "",
+            Some(&crate::MemoryMeta {
+                namespace: Some("private".into()),
+                ..Default::default()
+            }),
+        );
+        let filter = MemoryFilter::default();
+        let limits = scann::RecallOptions::default();
+        let recall = |text| {
+            index.candidates_at_limits(
+                &[Query {
+                    text,
+                    embedding: Some(&[1., 0.]),
+                }],
+                limits,
+                &ScannBase::default(),
+                &filter,
+            )
+        };
+        for (planned, ids) in [
+            ("bread BREAD ＢＲＥＡＤ", &["a", "v"][..]),
+            ("bread yeast", &["a", "b", "v"][..]),
+        ] {
+            let mut probe = recall("bread")?;
+            index.update_probe_keywords(
+                &mut probe,
+                "bread",
+                planned,
+                &filter,
+                limits.keyword_limit,
+            )?;
+            let reference = recall(planned)?;
+            assert_eq!(probe.ids, ids);
+            assert_eq!(probe.ids, reference.ids);
+            let hits = |pool: &RecallPool| {
+                let lane = &pool.lanes[0];
+                lane.vector
+                    .iter()
+                    .chain(&lane.keyword)
+                    .map(|hit| (hit.id.clone(), hit.score))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(hits(&probe), hits(&reference));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_cards_refill_only_incomplete_channels_and_preserve_variant_order() -> Result<()> {
+        let mut index = RetrievalIndex::default();
+        for i in 0..16 {
+            let id = format!("a-{i}");
+            index.insert(&id, &id, "coffee", Some(vec![0., 1.]));
+        }
+        index.insert("z", "z", "coffee", Some(vec![0.6, 0.8]));
+        index.insert("v", "v", "honey", Some(vec![1., 0.]));
+        index.insert("k", "k", "oatmeal", None);
+        index.insert("s", "s", "bread", None);
+        let library = ScannLibrary::load(
+            &ScannLibrary::default_path(),
+            scann::RecallOptions {
+                vector_limit: 1,
+                keyword_limit: 1,
+                ..Default::default()
+            },
+        )?;
+        let mut checks = HashMap::new();
+        let pool = index.candidates_matching(
+            &[
+                Query {
+                    text: "coffee",
+                    embedding: Some(&[1., 0.]),
+                },
+                Query {
+                    text: "bread",
+                    embedding: None,
+                },
+                Query {
+                    text: "oatmeal",
+                    embedding: Some(&[0., 1.]),
+                },
+            ],
+            &library,
+            &ScannBase::default(),
+            &MemoryFilter::default(),
+            |id| {
+                *checks.entry(id.to_owned()).or_insert(0) += 1;
+                !id.starts_with("a-")
+            },
+        )?;
+        assert_eq!(pool.ids, ["k", "s", "v", "z"]);
+        assert_eq!(pool.lanes[0].vector[0].id, "v");
+        assert_eq!(pool.lanes[0].keyword[0].id, "z");
+        assert!(pool.lanes[1].vector.is_empty());
+        assert_eq!(pool.lanes[1].keyword[0].id, "s");
+        assert_eq!(pool.lanes[2].vector[0].id, "z");
+        assert_eq!(pool.lanes[2].keyword[0].id, "k");
+        for id in ["v", "k", "s"] {
+            assert_eq!(checks[id], 1, "completed channel checked again");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_context_never_competes_with_the_sq8_boundary_for_budget() -> Result<()> {
         use crate::{Memory, Mutation, Options, Store, VectorStorage};
         let dir = tempfile::tempdir()?;
         let options = Options {
@@ -485,7 +1024,8 @@ mod candidate_tests {
 
         let store = Store::open(dir.path(), options)?;
         let index = &store.index.retrieval;
-        assert_eq!(index.changed_context.len(), 32);
+        assert_eq!(index.changes.len(), 32);
+        let view = index.for_query(&Default::default(), None);
         let lib = ScannLibrary::load(
             &ScannLibrary::default_path(),
             scann::RecallOptions {
@@ -496,7 +1036,7 @@ mod candidate_tests {
         let base = ScannBase::build(&lib, index)?;
         let run = |text, max_recompute| -> Result<_> {
             let mut requested = Vec::new();
-            let pool = index.candidates_with_recompute(
+            let pool = view.candidates_with_recompute(
                 &[
                     Query {
                         text,
@@ -507,15 +1047,22 @@ mod candidate_tests {
                         embedding: Some(&[1., 0.]),
                     },
                 ],
-                &lib,
+                lib.options,
                 &base,
                 &MemoryFilter::default(),
                 RecomputeOptions {
                     max_recompute,
                     ..Default::default()
                 },
-                |ids| {
-                    requested.extend(ids.iter().map(|s| s.to_string()));
+                |ids, batch| {
+                    match batch {
+                        RecomputeBatch::Ranked => {
+                            requested.extend(ids.iter().map(|s| s.to_string()))
+                        }
+                        RecomputeBatch::VisibleContext { total } => {
+                            assert_eq!((total, ids.len()), (32, 32))
+                        }
+                    }
                     Ok(ids
                         .iter()
                         .map(|&id| {
@@ -532,6 +1079,8 @@ mod candidate_tests {
                 },
             )?;
             assert_eq!(pool.recomputed_vectors, requested.len());
+            assert_eq!(pool.scoped_vectors, 32);
+            assert!(pool.lanes.iter().all(|l| l.vector[0].id == "A:2"));
             assert_eq!(
                 requested.iter().collect::<HashSet<_>>().len(),
                 requested.len()
@@ -546,10 +1095,145 @@ mod candidate_tests {
             "{unrelated:?}"
         );
         let (mixed, requested) = run("unique bakery", 16)?;
-        assert!(requested.iter().filter(|id| id.starts_with('v')).count() >= 12);
+        assert_eq!(
+            requested.iter().filter(|id| id.starts_with('v')).count(),
+            16
+        );
         assert!(mixed.lanes.iter().all(|lane| lane.vector[0].id == "A:2"));
-        assert_eq!(run("unique", 1)?.1, ["A:2"]);
+        assert_eq!(run("unique", 1)?.1.len(), 1);
         assert!(run("unique", 0)?.1.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_batches_keep_fp32_ties_and_finish_every_query_variant() -> Result<()> {
+        let plan = refine::Refinement {
+            limit: 1,
+            options: RecomputeOptions::default(),
+        };
+        let q = [0.6, 0.8000001, 0.];
+        let other = [0., 0., 1.];
+        let score = f64::from(dot(&q, &q));
+        assert!(score > 1.);
+        let lexical = [vec![RecallHit {
+            id: "A128".into(),
+            score: 2.,
+        }]];
+        let ids = (0..=260)
+            .rev()
+            .map(|n| format!("A{n:03}"))
+            .collect::<Vec<_>>();
+        let mut batches = Vec::new();
+        let (hits, count) = plan.score_scoped(
+            &[&q, &other],
+            &lexical,
+            ids.iter().map(|id| (id.as_str(), None)),
+            |batch| {
+                batches.push(batch.len());
+                Ok(batch
+                    .iter()
+                    .map(|&id| {
+                        let v = if id == "A260" { other } else { q };
+                        (id.to_owned(), Arc::new(v.to_vec()))
+                    })
+                    .collect())
+            },
+        )?;
+        assert_eq!(count, ids.len());
+        assert_eq!(batches, [1, 128, 128, 4]);
+        assert_eq!(hits[0][0].id, "A000");
+        assert_eq!(hits[0][0].score, score);
+        assert_eq!(hits[1][0].id, "A260");
+        // Even when a ready vector saturates the first lane, other variants
+        // and lexicographically earlier ties still need their own candidates.
+        let (mixed, seen) = plan.score_scoped(
+            &[&q, &other],
+            &lexical,
+            ids.iter()
+                .map(|id| (id.as_str(), (id == "A128").then_some(q.as_slice()))),
+            |batch| {
+                assert!(!batch.contains(&"A128"));
+                Ok(batch
+                    .iter()
+                    .map(|&id| {
+                        let v = if id == "A260" { other } else { q };
+                        (id.to_owned(), Arc::new(v.to_vec()))
+                    })
+                    .collect())
+            },
+        )?;
+        assert_eq!(seen, ids.len());
+        assert_eq!(mixed[0][0].id, "A000");
+        assert_eq!(mixed[0][0].score, score);
+        assert_eq!(mixed[1][0].id, "A260");
+        let zero = refine::Refinement { limit: 0, ..plan };
+        let (empty, zero_count) = zero.score_scoped(
+            &[&q, &other],
+            &lexical,
+            ids.iter().map(|id| (id.as_str(), None)),
+            |_| unreachable!("zero-limit scoped scoring must not resolve vectors"),
+        )?;
+        assert_eq!(zero_count, 0);
+        assert!(empty.iter().all(Vec::is_empty));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the native ScaNN shared library"]
+    fn partitioned_scoped_vectors_are_scored_before_truncation() -> Result<()> {
+        let lib = ScannLibrary::load(
+            &ScannLibrary::default_path(),
+            scann::RecallOptions {
+                vector_limit: 1,
+                exact_threshold: 16,
+                partitions_to_search: Some(128),
+                ..Default::default()
+            },
+        )?;
+        for (old, winner) in [(-1., "D:2"), (1., "rival000")] {
+            let mut index = RetrievalIndex::default();
+            index.insert("D:1", "D:1", "I met Barbara", None);
+            index.set_facets(
+                "D:1",
+                "D:1",
+                "",
+                Some(&crate::MemoryMeta {
+                    tags: vec!["preference".into()],
+                    ..Default::default()
+                }),
+            );
+            index.insert("D:2", "D:2", "no overlap", Some(vec![old, 0.]));
+            for i in 0..128 {
+                let id = format!("rival{i:03}");
+                let angle = 0.3 + i as f32 * 0.01;
+                index.insert(&id, &id, "note", Some(vec![angle.cos(), angle.sin()]));
+            }
+            let base = ScannBase::build(&lib, &index)?;
+            assert!(base.partitioned_for(&index, lib.options));
+            let mut index = Arc::new(index);
+            RetrievalIndex::exclude_tag(&mut index, "preference");
+            let view = index.for_query(&crate::engine::QueryContext::default(), None);
+            let pool = view.candidates_with_recompute(
+                &[Query {
+                    text: "unrelated",
+                    embedding: Some(&[1., 0.]),
+                }],
+                lib.options,
+                &base,
+                &MemoryFilter::default(),
+                RecomputeOptions {
+                    max_recompute: 0,
+                    ..Default::default()
+                },
+                |ids, batch| {
+                    assert!(matches!(batch, RecomputeBatch::VisibleContext { total: 1 }));
+                    assert_eq!(ids, ["D:2"]);
+                    Ok(HashMap::from([("D:2".into(), Arc::new(vec![-old, 0.]))]))
+                },
+            )?;
+            assert_eq!((pool.recomputed_vectors, pool.scoped_vectors), (0, 1));
+            assert_eq!(pool.lanes[0].vector[0].id, winner);
+        }
         Ok(())
     }
 
@@ -608,21 +1292,24 @@ mod candidate_tests {
             text: "",
             embedding: Some(&[1., 0.]),
         };
-        let hits = index.candidates_with_recompute(
-            &[query],
-            &lib,
-            &base,
-            &MemoryFilter::default(),
-            RecomputeOptions {
-                max_recompute: 1,
-                ..Default::default()
-            },
-            |ids| {
-                assert_eq!(ids, ["D:2"]);
-                Ok(HashMap::from([("D:2".into(), Arc::new(vec![-1., 0.]))]))
-            },
-        )?;
-        assert_eq!(hits.recomputed_vectors, 1);
+        let hits = index
+            .for_query(&Default::default(), None)
+            .candidates_with_recompute(
+                &[query],
+                lib.options,
+                &base,
+                &MemoryFilter::default(),
+                RecomputeOptions {
+                    max_recompute: 1,
+                    ..Default::default()
+                },
+                |ids, batch| {
+                    assert!(matches!(batch, RecomputeBatch::VisibleContext { total: 1 }));
+                    assert_eq!(ids, ["D:2"]);
+                    Ok(HashMap::from([("D:2".into(), Arc::new(vec![-1., 0.]))]))
+                },
+            )?;
+        assert_eq!((hits.recomputed_vectors, hits.scoped_vectors), (0, 1));
         assert_eq!(hits.lanes[0].vector[0].id, "rival");
         Ok(())
     }

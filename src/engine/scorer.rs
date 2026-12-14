@@ -22,6 +22,7 @@ pub(super) enum Scorer {
 pub(super) struct ScoreStats {
     pub(super) elapsed: Duration,
     pub(super) pairs: usize,
+    pub(super) memo_hits: usize,
     pub(super) extra_windows: usize,
 }
 /// A query-local memo. Exact rendered input includes attached neighbours and as-of dates.
@@ -69,16 +70,19 @@ impl Scorer {
         let mut docs = vec![None; pairs.iter().map(|p| p.1 + 1).max().unwrap_or(0)];
         let mut output = Vec::with_capacity(pairs.len());
         let mut destinations = Vec::new();
+        let mut memo_hits = 0usize;
         let window_terms = memo.keywords(keywords);
         for &(q, i) in pairs {
             let text = *docs[i].get_or_insert_with(|| document(i));
             let mut key = (memo.text(q), memo.text(text), None);
             if let Some(&score) = memo.scores.get(&key) {
+                memo_hits += 1;
                 output.push(score);
                 continue;
             }
             key.2 = Some(window_terms);
             if let Some(&score) = memo.scores.get(&key) {
+                memo_hits += 1;
                 output.push(score);
             } else {
                 let slot = *slots.entry(key).or_insert_with(|| {
@@ -152,6 +156,7 @@ impl Scorer {
         }
         stats.elapsed += start.elapsed();
         stats.pairs += scored.len();
+        stats.memo_hits += memo_hits;
         for (i, slot) in destinations {
             output[i] = scored[slot];
         }
@@ -295,6 +300,54 @@ mod tests {
             .unwrap();
         assert_eq!(cached, [first[15]]);
         assert_eq!(stats.pairs, 16);
+        assert_eq!(stats.memo_hits, 1);
         assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn failed_scoring_wave_does_not_count_discarded_memo_hits() {
+        struct Flaky(std::sync::atomic::AtomicBool);
+        impl RerankAdapter for Flaky {
+            fn is_yuanbao(&self) -> bool {
+                false
+            }
+            fn resource_kind(&self) -> ResourceKind {
+                ResourceKind::RemoteApi
+            }
+            fn score(&self, _: &str, pairs: &[(&str, &str)], _: Duration) -> Result<Vec<f32>> {
+                if self.0.swap(true, Ordering::Relaxed) {
+                    return Err(inference_error("temporary outage"));
+                }
+                Ok(vec![0.5; pairs.len()])
+            }
+        }
+        let scorer = Scorer::Adapter(
+            Arc::new(Flaky(std::sync::atomic::AtomicBool::new(false))),
+            String::new(),
+        );
+        let docs = ["cached", "uncached"];
+        let mut memo = ScoreMemo::default();
+        let mut stats = ScoreStats::default();
+        scorer
+            .score_timed(&[("q", 0)], |i| docs[i], None, &[], &mut stats, &mut memo)
+            .unwrap();
+        assert_eq!(stats.pairs, 1);
+        assert_eq!(stats.memo_hits, 0);
+
+        // Partial memo hit followed by adapter failure on the remaining pair.
+        assert!(
+            scorer
+                .score_timed(
+                    &[("q", 0), ("q", 1)],
+                    |i| docs[i],
+                    None,
+                    &[],
+                    &mut stats,
+                    &mut memo,
+                )
+                .is_err()
+        );
+        assert_eq!(stats.pairs, 1);
+        assert_eq!(stats.memo_hits, 0);
     }
 }

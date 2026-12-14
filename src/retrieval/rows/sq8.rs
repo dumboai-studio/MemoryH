@@ -8,9 +8,9 @@ use super::{Neighbor, Values};
 use crate::storage::format;
 #[cfg(feature = "engine")]
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 #[cfg(feature = "engine")]
 use std::collections::HashMap;
-use std::collections::BinaryHeap;
 
 #[derive(Clone, Copy)]
 struct Scale {
@@ -37,16 +37,51 @@ fn encode(row: &[f32], codes: &mut Vec<i8>) -> Scale {
     }
 }
 
-pub(super) struct Query {
+struct Query<'a> {
+    original: &'a [f32],
     codes: Vec<i8>,
     scale: Scale,
 }
 
-impl Query {
-    pub(super) fn new(row: &[f32]) -> Self {
-        let mut codes = Vec::with_capacity(row.len());
-        let scale = encode(row, &mut codes);
-        Self { codes, scale }
+impl Query<'_> {
+    fn upper_bound(&self, row: &[i8], scale: &Scale, eps_factor: f64) -> f64 {
+        let estimate = f64::from(code_dot(row, &self.codes)) * scale.step * self.scale.step;
+        let error = scale.residual * self.scale.norm
+            + (scale.norm + scale.residual) * self.scale.residual
+            + eps_factor * scale.norm * self.scale.norm;
+        estimate + error
+    }
+}
+
+/// Prepare quantized queries once per scan. Each query keeps the original
+/// coordinates used for exact or asymmetric scoring after bound pruning.
+pub(super) struct Scan<'a> {
+    queries: Vec<Query<'a>>,
+    dim: usize,
+    limit: usize,
+}
+
+impl<'a> Scan<'a> {
+    pub(super) fn new(queries: &[&'a [f32]], limit: usize) -> Self {
+        let dim = queries[0].len();
+        let queries = queries
+            .iter()
+            .map(|&original| {
+                assert_eq!(original.len(), dim);
+                let mut codes = Vec::with_capacity(dim);
+                let scale = encode(original, &mut codes);
+                Query {
+                    original,
+                    codes,
+                    scale,
+                }
+            })
+            .collect();
+        Self {
+            queries,
+            dim,
+            limit,
+        }
     }
 }
 
@@ -158,7 +193,7 @@ unsafe fn neon_dot(a: &[i8], b: &[i8]) -> i32 {
 
 #[cfg(feature = "engine")]
 #[derive(Clone, Copy)]
-pub(super) struct Floor(pub(super) f64);
+struct Floor(f64);
 
 #[cfg(feature = "engine")]
 impl Ord for Floor {
@@ -184,16 +219,16 @@ impl Eq for Floor {}
 
 #[cfg(feature = "engine")]
 #[derive(Clone, Copy)]
-pub(super) struct Candidate<'a> {
-    pub(super) id: &'a str,
-    pub(super) score: f32,
-    pub(super) band: f64,
-    pub(super) exact: bool,
+pub(in crate::retrieval) struct Candidate<'a> {
+    pub(in crate::retrieval) id: &'a str,
+    pub(in crate::retrieval) score: f32,
+    pub(in crate::retrieval) band: f64,
+    pub(in crate::retrieval) exact: bool,
 }
 
 #[cfg(feature = "engine")]
 impl Candidate<'_> {
-    pub(super) fn cmp_rank(&self, other: &Self) -> Ordering {
+    pub(in crate::retrieval) fn cmp_rank(&self, other: &Self) -> Ordering {
         other
             .score
             .total_cmp(&self.score)
@@ -202,20 +237,75 @@ impl Candidate<'_> {
 }
 
 #[cfg(feature = "engine")]
-pub(super) fn push_floor(heap: &mut BinaryHeap<Floor>, k: usize, lower: f64) {
-    if heap.len() < k {
-        heap.push(Floor(lower));
-    } else if lower > heap.peek().unwrap().0 {
-        *heap.peek_mut().unwrap() = Floor(lower);
-    }
+pub(super) struct CandidatePool<'a> {
+    candidates: Vec<Candidate<'a>>,
+    floor: BinaryHeap<Floor>,
+    limit: usize,
+    next_prune: usize,
+    pruned_at: f64,
+    #[cfg(test)]
+    inspected: usize,
 }
 
 #[cfg(feature = "engine")]
-pub(super) fn safe_cutoff(heap: &BinaryHeap<Floor>, k: usize) -> f64 {
-    if heap.len() == k {
-        heap.peek().unwrap().0
-    } else {
-        f64::NEG_INFINITY
+impl<'a> CandidatePool<'a> {
+    pub(super) fn new(limit: usize, rows: usize) -> Self {
+        Self {
+            candidates: Vec::with_capacity(limit.saturating_mul(2).min(512)),
+            floor: BinaryHeap::with_capacity(limit.min(rows)),
+            limit,
+            next_prune: limit.saturating_mul(8).max(256),
+            pruned_at: f64::NEG_INFINITY,
+            #[cfg(test)]
+            inspected: 0,
+        }
+    }
+
+    pub(super) fn cutoff(&self) -> f64 {
+        if self.floor.len() == self.limit {
+            self.floor.peek().unwrap().0
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    fn prune(&mut self, cutoff: f64) {
+        #[cfg(test)]
+        {
+            self.inspected += self.candidates.len();
+        }
+        self.candidates
+            .retain(|c| f64::from(c.score) + c.band >= cutoff);
+        self.pruned_at = cutoff;
+    }
+
+    /// Only candidates whose upper bound clears the current cutoff enter here.
+    pub(super) fn push(&mut self, candidate: Candidate<'a>) {
+        let lower = f64::from(candidate.score) - candidate.band;
+        if self.floor.len() < self.limit {
+            self.floor.push(Floor(lower));
+        } else if lower > self.cutoff() {
+            *self.floor.peek_mut().unwrap() = Floor(lower);
+        }
+        self.candidates.push(candidate);
+        if self.candidates.len() >= self.next_prune && self.cutoff() > self.pruned_at {
+            self.prune(self.cutoff());
+            // Tied or overlapping intervals may all survive. Across blocks,
+            // wait for at least as many new rows as retained rows before
+            // scanning the pool again, even if the cutoff rises every time.
+            self.next_prune = self
+                .limit
+                .saturating_mul(8)
+                .max(256)
+                .max(self.candidates.len().saturating_mul(2));
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Vec<Candidate<'a>> {
+        if self.cutoff() > self.pruned_at {
+            self.prune(self.cutoff());
+        }
+        self.candidates
     }
 }
 
@@ -274,37 +364,28 @@ impl Codes {
     pub(super) fn search<'a>(
         &self,
         values: &Values,
-        dim: usize,
         id_at: impl Fn(usize) -> Option<&'a str>,
-        approx: &[Query],
-        exact: &[&[f32]],
-        k: usize,
+        scan: &Scan<'_>,
         heaps: &mut [BinaryHeap<Neighbor<'a>>],
     ) {
-        for ((q, original), heap) in approx.iter().zip(exact).zip(heaps) {
+        let (dim, k) = (scan.dim, scan.limit);
+        let eps_factor = 2. * dim as f64 * f64::from(f32::EPSILON);
+        for (q, heap) in scan.queries.iter().zip(heaps) {
             for (i, (row, s)) in self.rows.chunks_exact(dim).zip(&self.scales).enumerate() {
-                let dot = code_dot(row, &q.codes);
-                let estimate = f64::from(dot) * s.step * q.scale.step;
-                let error = s.residual * q.scale.norm
-                    + (s.norm + s.residual) * q.scale.residual
-                    + 2. * dim as f64 * f64::from(f32::EPSILON) * s.norm * q.scale.norm;
-                if heap.len() == k && estimate + error < f64::from(heap.peek().unwrap().score) {
+                if heap.len() == k
+                    && q.upper_bound(row, s, eps_factor) < f64::from(heap.peek().unwrap().score)
+                {
                     continue;
                 }
                 let Some(id) = id_at(i) else {
                     continue;
                 };
                 let score = if values.is_compact_row(i) {
-                    asymmetric_dot(original, row, s.step)
+                    asymmetric_dot(q.original, row, s.step)
                 } else {
-                    crate::retrieval::dot(original, &values.row(i, dim))
+                    crate::retrieval::dot(q.original, &values.row(i, dim))
                 };
-                let hit = Neighbor { id, score };
-                if heap.len() < k {
-                    heap.push(hit);
-                } else if hit < *heap.peek().unwrap() {
-                    *heap.peek_mut().unwrap() = hit;
-                }
+                Neighbor::observe(heap, k, id, score);
             }
         }
     }
@@ -315,39 +396,25 @@ impl Codes {
     pub(super) fn search_compact<'a>(
         &self,
         values: &Values,
-        dim: usize,
         id_at: impl Fn(usize) -> Option<&'a str>,
-        approx: &[Query],
-        exact: &[&[f32]],
-        k: usize,
+        scan: &Scan<'_>,
         opts: RecomputeOptions,
-        floors: &mut [BinaryHeap<Floor>],
-        candidates: &mut [Vec<Candidate<'a>>],
+        pools: &mut [CandidatePool<'a>],
     ) {
+        let dim = scan.dim;
         let inv_sqrt_dim = 1.0 / (dim as f64).sqrt();
         let eps_factor = 2.0 * (dim as f64) * f64::from(f32::EPSILON);
-        let prune_limit = k.saturating_mul(8).max(256);
-        for (((q, original), floor), pool) in approx
-            .iter()
-            .zip(exact)
-            .zip(floors.iter_mut())
-            .zip(candidates.iter_mut())
-        {
-            let mut cutoff = safe_cutoff(floor, k);
+        for (q, pool) in scan.queries.iter().zip(pools) {
+            let mut cutoff = pool.cutoff();
             for (i, (row, s)) in self.rows.chunks_exact(dim).zip(&self.scales).enumerate() {
-                let dot = code_dot(row, &q.codes);
-                let est_sym = f64::from(dot) * s.step * q.scale.step;
-                let err_sym = s.residual * q.scale.norm
-                    + (s.norm + s.residual) * q.scale.residual
-                    + eps_factor * s.norm * q.scale.norm;
-                if est_sym + err_sym < cutoff {
+                if q.upper_bound(row, s, eps_factor) < cutoff {
                     continue;
                 }
                 let Some(id) = id_at(i) else {
                     continue;
                 };
                 let (score, band, is_exact) = if values.is_compact_row(i) {
-                    let score = asymmetric_dot(original, row, s.step);
+                    let score = asymmetric_dot(q.original, row, s.step);
                     let worst = s.residual * q.scale.norm + eps_factor * s.norm * q.scale.norm;
                     let band = if opts.sigma_multiplier.is_finite() {
                         let sigma = s.residual * q.scale.norm * inv_sqrt_dim;
@@ -359,7 +426,7 @@ impl Codes {
                     (score, band, false)
                 } else {
                     (
-                        crate::retrieval::dot(original, &values.row(i, dim)),
+                        crate::retrieval::dot(q.original, &values.row(i, dim)),
                         0.0,
                         true,
                     )
@@ -373,11 +440,7 @@ impl Codes {
                     band,
                     exact: is_exact,
                 });
-                push_floor(floor, k, f64::from(score) - band);
-                cutoff = safe_cutoff(floor, k);
-                if pool.len() > prune_limit && floor.len() == k {
-                    pool.retain(|c| f64::from(c.score) + c.band >= cutoff);
-                }
+                cutoff = pool.cutoff();
             }
         }
     }
@@ -387,7 +450,7 @@ impl Codes {
 /// top-anchor ordering or top-K membership is uncertain within `band`, prioritized
 /// by top-anchor near-ties first and cutoff closeness second.
 #[cfg(feature = "engine")]
-pub(super) fn select_uncertain_ids<'a>(
+pub(in crate::retrieval) fn select_uncertain_ids<'a>(
     candidates: &[Vec<Candidate<'a>>],
     k: usize,
     opts: RecomputeOptions,
@@ -467,6 +530,101 @@ pub(super) fn select_uncertain_ids<'a>(
 #[cfg(test)]
 mod tests {
     use crate::{Memory, Mutation, Options, Store, VectorStorage};
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn tied_sq8_blocks_keep_lexical_id_order_through_overlay_and_removal() -> crate::Result<()> {
+        use super::super::{RecomputeOptions, VectorRows};
+        use std::sync::Arc;
+        const N: usize = 2048;
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(
+            dir.path(),
+            Options::default().with_vector_storage(VectorStorage::CompactSq8),
+        )?;
+        let batch: Vec<_> = (0..N)
+            .rev()
+            .map(|n| {
+                let id = format!("id-{n:04}");
+                Mutation::Put(Memory {
+                    key: id.clone(),
+                    id,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let mut values = vec![0.; 32];
+        values[0] = 1.;
+        let vector = Arc::new(values);
+        db.apply_with_embeddings(&batch, &vec![Some(vector.as_slice()); N])?;
+        let index = &db.index.retrieval;
+        let mut rows = index.vectors.clone();
+        assert!(rows.has_compact());
+        let mut floats = VectorRows::default();
+        for g in 1..=N as u64 {
+            floats.insert(g, &vector, None);
+        }
+        rows.overlay(floats);
+        assert!(!rows.has_compact());
+        rows.overlay(index.vectors.clone());
+        assert!(rows.has_compact());
+        for limit in [1, 128] {
+            let (hits, _) = rows.scores_batch_with_recompute(
+                &[&vector],
+                limit,
+                true,
+                RecomputeOptions::default(),
+                |g| index.vector_name(g),
+                |ids| {
+                    Ok(ids
+                        .iter()
+                        .map(|id| ((*id).to_owned(), vector.clone()))
+                        .collect())
+                },
+            )?;
+            let expected: Vec<_> = (0..limit).map(|i| format!("id-{i:04}")).collect();
+            assert_eq!(
+                hits[0].iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        for g in 1..=N as u64 {
+            rows.remove(g);
+        }
+        assert!(!rows.has_compact());
+        assert!(index.vectors.has_compact());
+        Ok(())
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn pruning_cost_is_linear_for_ties_and_slowly_rising_cutoffs() {
+        use super::{Candidate, CandidatePool};
+        const N: usize = 16_384;
+        for step in [0., 0.000001, 0.00005] {
+            let mut pool = CandidatePool::new(128, N);
+            let mut all = Vec::new();
+            for i in 0..N {
+                let hit = Candidate {
+                    id: "row",
+                    score: i as f32 * step,
+                    band: 0.02,
+                    exact: false,
+                };
+                all.push(hit);
+                pool.push(hit);
+            }
+            // Count work, not wall time. Every pass must be paid for by
+            // new admissions. The last pass still enforces the final bound.
+            assert!(pool.inspected <= 2 * N, "{}", pool.inspected);
+            let cutoff = f64::from(all[N - 128].score) - all[N - 128].band;
+            all.retain(|c| f64::from(c.score) + c.band >= cutoff);
+            let kept = pool.finish();
+            assert_eq!(kept.len(), all.len());
+            assert!(kept.iter().zip(&all).all(|(a, b)| a.score == b.score));
+        }
+    }
+
     #[test]
     #[ignore = "uses an existing benchmark_checkpoint_open fixture in a fresh process"]
     fn benchmark_wal_vector_search() {
@@ -723,12 +881,13 @@ mod tests {
             .into_iter()
             .map(|i| normalized[&ids[i]].as_slice())
             .collect();
-        let fp32_hits = fp32_store.index.retrieval.vectors.scores_batch(
-            &queries,
-            16,
-            true,
-            |g| fp32_store.index.retrieval.vector_name(g),
-        );
+        let fp32_hits = fp32_store
+            .index
+            .retrieval
+            .vectors
+            .scores_batch(&queries, 16, true, |g| {
+                fp32_store.index.retrieval.vector_name(g)
+            });
         let exact_opts = super::super::RecomputeOptions {
             max_recompute: usize::MAX,
             sigma_multiplier: f64::INFINITY,
@@ -836,7 +995,9 @@ mod tests {
         let replacement_v = next_vec();
         all_vecs.insert(
             "m005-v2".into(),
-            std::sync::Arc::new(crate::retrieval::normalize(replacement_v.iter().copied()).unwrap()),
+            std::sync::Arc::new(
+                crate::retrieval::normalize(replacement_v.iter().copied()).unwrap(),
+            ),
         );
         store
             .apply_with_embeddings(
@@ -860,13 +1021,14 @@ mod tests {
             )
             .unwrap();
 
-        let query = all_vecs["m005-v2"].clone();
-        let baseline = store.index.retrieval.vectors.scores_batch(
-            &[query.as_slice()],
-            12,
-            true,
-            |g| store.index.retrieval.vector_name(g),
-        );
+        // Query the new FP32 tail and older SQ8 segments in the same scan.
+        // Repeating a query also checks that each lane keeps its original vector.
+        let queries = ["m005-v2", "m001", "m090", "m005-v2"].map(|id| all_vecs[id].as_slice());
+        let baseline = store
+            .index
+            .retrieval
+            .vectors
+            .scores_batch(&queries, 12, true, |g| store.index.retrieval.vector_name(g));
 
         // Keep the newest sealed segment in FP32 and compact all older sealed segments.
         let stats = store.compact_sealed_vectors(1).unwrap();
@@ -895,7 +1057,7 @@ mod tests {
                 .retrieval
                 .vectors
                 .scores_batch_with_recompute(
-                    &[query.as_slice()],
+                    &queries,
                     12,
                     true,
                     exact_opts,
@@ -908,9 +1070,12 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let got: Vec<_> = hits[0].iter().map(|h| h.id.as_str()).collect();
-            let exp: Vec<_> = baseline[0].iter().map(|h| h.id.as_str()).collect();
-            assert_eq!(got, exp);
+            assert_eq!(hits.len(), queries.len());
+            for (actual, expected) in hits.iter().zip(&baseline) {
+                let got: Vec<_> = actual.iter().map(|h| h.id.as_str()).collect();
+                let exp: Vec<_> = expected.iter().map(|h| h.id.as_str()).collect();
+                assert_eq!(got, exp);
+            }
         };
         verify(&mut store);
         drop(store);

@@ -34,6 +34,7 @@ pub(crate) struct Location {
 }
 
 pub(crate) struct Log {
+    pub(super) model_bound: bool,
     directory: PathBuf,
     active: File,
     segment: u64,
@@ -85,7 +86,7 @@ impl Log {
         }
 
         let lock = DirectoryLock(lock);
-        let segments = list_segments(&directory)?;
+        let (segments, model_bound) = list_segments(&directory)?;
         let last_compact = segments
             .last()
             .and_then(|&last| state.resume_compacted(&directory, last))
@@ -133,6 +134,7 @@ impl Log {
             ),
         };
         Ok(Self {
+            model_bound,
             directory,
             active,
             segment,
@@ -331,7 +333,7 @@ impl Log {
             delta: cfg!(all(unix, target_endian = "little")).then(checkpoint::Delta::default),
             ..Default::default()
         };
-        let segments = list_segments(&self.directory)?;
+        let (segments, _) = list_segments(&self.directory)?;
         let last_compact = segments
             .last()
             .and_then(|&last| fresh.resume_compacted(&self.directory, last))
@@ -561,7 +563,8 @@ pub(crate) fn read_segment(dir: &Path, id: u64) -> io::Result<File> {
     }
 }
 
-fn list_segments(directory: &Path) -> Result<Vec<u64>> {
+fn list_segments(directory: &Path) -> Result<(Vec<u64>, bool)> {
+    let mut model_bound = false;
     let mut segments = Vec::new();
     for dir in [directory.to_owned(), directory.join(ARCHIVE)] {
         let entries = match fs::read_dir(&dir) {
@@ -571,7 +574,12 @@ fn list_segments(directory: &Path) -> Result<Vec<u64>> {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".mhl")) else {
+            let Some(name) = name.to_str() else { continue };
+            if dir == directory && super::binding::is_marker(name) && entry.path().is_file() {
+                model_bound = true;
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".mhl") else {
                 continue;
             };
             let id = u64::from_str_radix(stem, 16)
@@ -588,7 +596,7 @@ fn list_segments(directory: &Path) -> Result<Vec<u64>> {
             "duplicate or gap in segment sequence".into(),
         ));
     }
-    Ok(segments)
+    Ok((segments, model_bound))
 }
 
 fn create_segment(directory: &Path, id: u64) -> Result<File> {

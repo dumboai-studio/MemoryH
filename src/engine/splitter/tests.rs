@@ -16,7 +16,8 @@ fn simple_inventory_adds_one_recall_view_without_an_aspect() {
     assert!(plan.inventory_recall_view().is_none());
     plan.intent = QueryIntent::Inventory;
     // Multi-variant inventory keeps the recall view when topics/keywords add novel terms.
-    plan.variants.push("Which exhibitions did I visit last year?".into());
+    plan.variants
+        .push("Which exhibitions did I visit last year?".into());
     assert_eq!(
         plan.inventory_recall_view().as_deref(),
         Some("exhibition show gallery visit")

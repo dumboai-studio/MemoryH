@@ -9,7 +9,7 @@ use std::sync::Arc;
 struct Row {
     number: u64,
     vector: u64,
-    context_signature: u64,
+    context_signature: super::context::Signature,
     id: [u32; 2],
     key: [u32; 2],
     terms: [u32; 2],
@@ -34,7 +34,7 @@ pub(super) struct View<'a> {
     pub key: &'a str,
     pub number: u64,
     pub vector: Option<u64>,
-    pub context_signature: u64,
+    pub context_signature: super::context::Signature,
     pub terms: &'a [u64],
     pub len: usize,
     pub user: bool,
@@ -132,6 +132,8 @@ impl Table {
         }
     }
     pub(super) fn get(&self, id: &str, hash: u64) -> Option<View<'_>> {
+        #[cfg(test)]
+        super::tests::FROZEN_LOOKUPS.set(super::tests::FROZEN_LOOKUPS.get() + 1);
         if !self.bloom.contains(hash) {
             return None;
         }

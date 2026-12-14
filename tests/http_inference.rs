@@ -15,6 +15,27 @@ use std::{
 };
 const TIMEOUT: Duration = Duration::from_secs(4);
 
+#[test]
+fn http_embedding_models_must_identify_their_vector_space_before_binding() {
+    use memoryh::engine::FP16_MARKER;
+    let adapter = |model| HttpEmbeddingAdapter::new("http://127.0.0.1:1", model, None).unwrap();
+    for model in ["Qwen/Qwen3-Embedding-0.6B", "Qwen3-Embedding-0.6B"] {
+        assert_eq!(adapter(model).marker(), FP16_MARKER);
+    }
+    let custom = adapter("another-model");
+    assert!(custom.marker().is_empty());
+    let custom = custom.with_space("team-v1", 32).unwrap();
+    assert_eq!((custom.marker(), custom.dimension()), ("team-v1", 32));
+    for (marker, dim) in [
+        ("", 1024),
+        ("bad/marker", 1024),
+        ("custom", 0),
+        (FP16_MARKER, 32),
+    ] {
+        assert!(adapter("custom").with_space(marker, dim).is_err());
+    }
+}
+
 /// Serve independent connections concurrently; an absent request fails the test within a deadline.
 fn server(
     n: usize,
@@ -224,7 +245,10 @@ fn two_stores_share_an_http_adapter_with_overlapping_queries() {
         assert_eq!(*arrivals, 2, "the second store was queued behind the first");
         json!({"choices":[{"index":0,"logprobs":{"top_logprobs":[{"yes":-0.25,"no":-5.0}]}}]})
     });
-    let embedding = HttpEmbeddingAdapter::new(&base, "Qwen", None).unwrap();
+    let embedding = HttpEmbeddingAdapter::new(&base, "Qwen", None)
+        .unwrap()
+        .with_space(memoryh::engine::FP16_MARKER, 1024)
+        .unwrap();
     let rerank = HttpRerankAdapter::new(
         &base,
         "Yuanbao",
@@ -551,10 +575,26 @@ fn resource_budgets_and_three_hop_search_use_the_production_retrieval_path() {
     assert_eq!(*shared.lock().unwrap(), ["Zhou"]);
     drop(store);
     shared.lock().unwrap().clear();
-    let store =
-        MemoryEngine::open(&chain, Options::default(), models.with_max_hops(3).unwrap()).unwrap();
+    let models = models.with_max_hops(3).unwrap();
+    let store = MemoryEngine::open(&chain, Options::default(), models.clone()).unwrap();
     let p = store.retrieve_profiled(q, 3).unwrap();
     assert_eq!(*shared.lock().unwrap(), ["Zhou", "Ming"]);
     assert_eq!(p.follow_up_hops, 2);
     assert_eq!(p.ranked_ids, ["r000", "r002", "r001"]);
+    // Both follow-ups hit the same SQ8 near-ties. Each retrieval gets one
+    // budget for all three hops, independent of global embedding caching.
+    store.compact_vectors().unwrap();
+    drop(store);
+    let models = models.with_recompute_options(memoryh::engine::RecomputeOptions {
+        max_recompute: 1,
+        cache_capacity: 0,
+        ..Default::default()
+    });
+    let store = MemoryEngine::open(&chain, Options::default(), models).unwrap();
+    for _ in 0..2 {
+        let p = store.retrieve_profiled(q, 3).unwrap();
+        assert_eq!(p.follow_up_hops, 2);
+        assert_eq!(p.recomputed_vectors, 1);
+        assert_eq!(p.ranked_ids, ["r000", "r002", "r001"]);
+    }
 }

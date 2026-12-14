@@ -29,7 +29,7 @@ fn derived_namespace_is_reserved_for_all_original_write_forms() {
         },
     ] {
         assert!(matches!(
-            validate_originals(&[operation]),
+            crate::metadata::validate_originals(&[operation]),
             Err(crate::Error::Conflict(_))
         ));
     }
@@ -88,14 +88,21 @@ fn source_cutoff_precedes_summary_top_k_and_does_not_change_other_queries() -> R
     )?;
     let search = |context: QueryContext| -> Result<_> {
         let mut view = side.clone();
-        let raw = store.index.retrieval.for_query(&context);
+        let raw = store.index.retrieval.for_query(&context, None);
         view.restrict_time(&context, &raw);
         let q = Query {
             text: "",
             embedding: Some(&[1., 0.]),
         };
         Ok(view
-            .recall(&[q], &lib, QueryIntent::Lookup, &context, Stage::First)?
+            .recall(
+                &[q],
+                &lib,
+                QueryIntent::Lookup,
+                &context,
+                Stage::First,
+                |_| true,
+            )?
             .top)
     };
     assert_eq!(
@@ -398,7 +405,14 @@ fn calendar_fills_all_four_places_after_scope_and_time_filters() -> Result<()> {
         text: "today",
         embedding: None,
     };
-    let plans = snapshot.recall(&[query], &lib, QueryIntent::Lookup, &context, Stage::First)?;
+    let plans = snapshot.recall(
+        &[query],
+        &lib,
+        QueryIntent::Lookup,
+        &context,
+        Stage::First,
+        |_| true,
+    )?;
     assert_eq!(plans.top, ["p5", "p6", "p7", "p8"]);
     Ok(())
 }
@@ -511,6 +525,7 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
         heads: &heads,
         revision: cursor.revision(),
         context: &context,
+        exclude_tag: None,
         source_heads: &heads,
         distiller: None,
         recomputer: None,
@@ -1043,4 +1058,247 @@ fn named_entity_and_event_cards_use_live_dated_originals_across_sessions() {
             assert_eq!(meta["line_sources"][n - 1], json!(["v1"]));
         }
     }
+}
+
+fn mixed_source_cards() -> Result<(tempfile::TempDir, Store, Snapshot)> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path(), Options::default())?;
+    store.apply(&[
+        Mutation::Put(memory("private", "private", "", "coffee").with_metadata(
+            crate::MemoryMeta {
+                tags: vec!["preference".into()],
+                ..Default::default()
+            },
+        )),
+        Mutation::Put(memory("visible", "visible", "", "coffee")),
+        Mutation::Put(memory("also-visible", "also-visible", "", "coffee")),
+    ])?;
+    let mut side = Snapshot {
+        through_revision: 1,
+        ..Default::default()
+    };
+    for i in 0..=16 {
+        let id = format!("plan-{i:02}");
+        let mixed = i < 16;
+        let source = if mixed { "private" } else { "also-visible" };
+        let vector = if mixed { vec![1., 0.] } else { vec![0., 1.] };
+        // The intersection of the two sources' tags is empty on every card.
+        Arc::make_mut(&mut side.index).insert(&id, &id, "coffee", Some(vector));
+        side.insert_sourced(
+            Summary {
+                row_bound: None,
+                record: Record {
+                    revision: 1,
+                    supersedes: None,
+                    memory: memory(&id, &id, "", "coffee"),
+                },
+                meta: DistilledMeta {
+                    entities: vec![],
+                    kind: DistilledKind::Foresight,
+                    domain: FacetDomain::Diet,
+                    valid_window: Some(("2025-01-01".into(), "2025-01-03".into())),
+                    event_date: None,
+                    topics: vec![],
+                    source_ids: vec![
+                        (source.into(), source.into()),
+                        ("visible".into(), "visible".into()),
+                    ],
+                    source_days: vec![None; 2],
+                    through_revision: 1,
+                },
+            },
+            &store.index.retrieval,
+        )?;
+    }
+    Ok((dir, store, side))
+}
+
+#[test]
+fn one_excluded_source_masks_a_card_before_both_lanes_follow_up_and_calendar() -> Result<()> {
+    let (_dir, store, mut side) = mixed_source_cards()?;
+    let lib = ScannLibrary::load(
+        &ScannLibrary::default_path(),
+        crate::retrieval::scann::RecallOptions {
+            vector_limit: 1,
+            keyword_limit: 1,
+            ..Default::default()
+        },
+    )?;
+    let context = QueryContext {
+        question_date: session_date("2025-01-02"),
+        ..Default::default()
+    };
+    let mut raw = store.index.retrieval.clone();
+    RetrievalIndex::exclude_tag(&mut raw, "preference");
+    let mut filtered = side.clone();
+    filtered.exclude_tag("preference");
+    filtered.restrict_time(&context, &raw);
+    for stage in [Stage::First, Stage::FollowUp] {
+        for q in [
+            Query {
+                text: "coffee",
+                embedding: None,
+            },
+            Query {
+                text: "",
+                embedding: Some(&[1., 0.]),
+            },
+        ] {
+            let hits = |s: &Snapshot| {
+                s.recall(
+                    std::slice::from_ref(&q),
+                    &lib,
+                    QueryIntent::Lookup,
+                    &context,
+                    stage,
+                    |_| true,
+                )
+            };
+            assert_eq!(hits(&filtered)?.top, ["plan-16"]);
+            assert_eq!(hits(&side)?.top, ["plan-00"]);
+        }
+    }
+    let calendar = filtered.recall(
+        &[Query {
+            text: "today",
+            embedding: None,
+        }],
+        &lib,
+        QueryIntent::Lookup,
+        &context,
+        Stage::First,
+        |_| true,
+    )?;
+    assert_eq!(calendar.top, ["plan-16"]);
+    for i in 0..16 {
+        side.remove(&format!("plan-{i:02}"));
+    }
+    let before = side.index.clone();
+    side.exclude_tag("preference");
+    assert!(
+        Arc::ptr_eq(&before, &side.index),
+        "all mixed masks were removed"
+    );
+    Ok(())
+}
+
+#[test]
+fn lagging_cards_do_not_displace_a_dual_channel_winner_below_the_stage_quota() -> Result<()> {
+    let (_dir, store, mut side) = mixed_source_cards()?;
+    let both = side.entries["plan-16"].clone();
+    // Each lane starts with 16 stale and 16 distinct single-channel hits.
+    // The next card in both lanes wins reciprocal-rank fusion when all
+    // live candidates get to compete, even for an eight-card follow-up.
+    for i in 0..16 {
+        for (prefix, body, vector) in [
+            ("lex", "coffee", vec![-1., 0.]),
+            ("vec", "tea", vec![1., 0.]),
+            // Keep lexical-only hits below the expanded vector cutoff.
+            ("other", "tea", vec![-0.6, 0.8]),
+        ] {
+            let id = format!("{prefix}-{i:02}");
+            Arc::make_mut(&mut side.index).insert(&id, &id, body, Some(vector));
+            let mut s = (*both).clone();
+            s.record.memory = memory(&id, &id, "", body);
+            side.insert_sourced(s, &store.index.retrieval)?;
+        }
+    }
+    let library = ScannLibrary::load(
+        &ScannLibrary::default_path(),
+        crate::retrieval::scann::RecallOptions {
+            vector_limit: 32,
+            keyword_limit: 32,
+            ..Default::default()
+        },
+    )?;
+    let context = QueryContext::default();
+    let mut masked = side.clone();
+    masked.exclude_tag("preference");
+    for stage in [Stage::First, Stage::FollowUp] {
+        let hits = |s: &Snapshot| {
+            s.recall(
+                &[Query {
+                    text: "coffee",
+                    embedding: Some(&[1., 0.]),
+                }],
+                &library,
+                QueryIntent::Lookup,
+                &context,
+                stage,
+                |card| card.meta.source_ids.iter().all(|(_, id)| id != "private"),
+            )
+        };
+        let reference = hits(&masked)?;
+        assert_eq!(reference.top[0], "plan-16");
+        assert_eq!(hits(&side)?.top, reference.top);
+    }
+    Ok(())
+}
+
+#[test]
+fn lagging_cards_leave_space_for_live_evidence_and_still_request_repair() -> Result<()> {
+    let (_dir, store, side) = mixed_source_cards()?;
+    let store = store.into_shared();
+    store.apply(&[Mutation::Retract {
+        key: "private".into(),
+        expected_id: "private".into(),
+    }])?;
+    let (raw, heads, source_heads, cursor) = store.retrieval_directories()?;
+    assert_eq!((side.through_revision, cursor.revision()), (1, 2));
+    let context = QueryContext {
+        question_date: session_date("2025-01-02"),
+        ..Default::default()
+    };
+    let base = ScannBase::default();
+    for limit in [1, 128] {
+        let library = ScannLibrary::load(
+            &ScannLibrary::default_path(),
+            crate::retrieval::scann::RecallOptions {
+                vector_limit: limit,
+                keyword_limit: limit,
+                ..Default::default()
+            },
+        )?;
+        let read = ReadSnapshot {
+            raw: &raw,
+            heads: &heads,
+            source_heads: &source_heads,
+            side: &side,
+            revision: cursor.revision(),
+            context: &context,
+            source: &store,
+            library: &library,
+            base: &base,
+            exclude_tag: None,
+            distiller: None,
+            recomputer: None,
+        };
+        for stage in [Stage::First, Stage::FollowUp] {
+            for q in [
+                Query {
+                    text: "coffee",
+                    embedding: None,
+                },
+                Query {
+                    text: "",
+                    embedding: Some(&[1., 0.]),
+                },
+                Query {
+                    text: "today",
+                    embedding: None,
+                },
+            ] {
+                if stage == Stage::FollowUp && q.text == "today" {
+                    continue;
+                }
+                let (_, expansion) = read.recall(&[q], QueryIntent::Lookup, stage)?;
+                assert_eq!(expansion.summaries.len(), 1);
+                assert_eq!(expansion.priority[0], "plan-16");
+                assert!(expansion.priority.iter().any(|id| id == "visible"));
+                assert!(expansion.priority.iter().all(|id| id != "private"));
+                assert!(expansion.repair_ids.iter().any(|id| id == "private"));
+            }
+        }
+    }
+    Ok(())
 }
