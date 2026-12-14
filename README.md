@@ -65,14 +65,26 @@ See the [run summary](benchmarks/reports/longmemeval-s-20261214.json) and [full 
 
 MemoryH answered **1,460 of 1,540 questions correctly (94.81%)** across 10 English conversations. The December 14, 2026 run used [MemoryH `c511f56`](https://github.com/elloray/MemoryH/commit/c511f568fc7ac1b535b8ccfb0927f73d018f8c8d) on an Apple M5 Max with 128 GiB of unified memory. Each conversation had its own index.
 
-| Question type | Correct / total | Accuracy |
-| --- | ---: | ---: |
-| Single-hop | 811 / 841 | 96.43% |
-| Multi-hop | 267 / 282 | 94.68% |
-| Temporal | 305 / 321 | 95.02% |
-| Open-domain | 77 / 96 | 80.21% |
+| System | Reader | Judge | Correct / total | Accuracy |
+| --- | --- | --- | ---: | ---: |
+| **MemoryH** | GPT-5.4 (`medium`) | GPT-5.4, single pass | **1,460 / 1,540** | **94.81%** |
+| [Zep](https://www.getzep.com/research/memory-benchmarks/) | GPT-5.4 (`medium`) | GPT-5.4 | 1,459 / 1,540 | 94.74% |
+| [Mem0 Platform (Top 200)](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/README.md#locomo) | Unspecified in summary | Unspecified in summary | 1,425 / 1,540 | 92.53% |
+| [ContextStream](https://www.contextstream.io/benchmarks) | Claude Opus 5.5 | GPT-4o-mini, majority of 3 | 1,474 / 1,540 | 95.71% |
 
-We used the [Mem0 LoCoMo prompts and scoring rules](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py) with up to 200 retrieved memories per question, excluding adversarial questions. GPT-5.4 answered with `medium` reasoning and graded each answer once at the default reasoning setting. The reader averaged 9,263 input tokens per question.
+We calculated each percentage from the reported counts. The other teams ran their own evaluations with different retrieval and grading settings.
+
+We used the [Mem0 LoCoMo prompts and scoring rules](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py) with up to 200 retrieved memories per question, excluding adversarial questions. The reader averaged 9,263 input tokens per question. The judge used the default reasoning setting.
+
+For the **breakdown by question type**, we compared MemoryH with [Mem0's per-question Top 200 results](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/results/platform/locomo_results.json). The file lists GPT-5 as both reader and judge. It contains 1,410 correct answers, 129 wrong answers and one error. The published summary above reports 1,425 correct answers.
+
+| Question type | MemoryH | Mem0 per-question results |
+| --- | ---: | ---: |
+| Single-hop | 811 / 841 (96.43%) | 776 / 841 (92.27%) |
+| Multi-hop | 267 / 282 (94.68%) | 263 / 282 (93.26%) |
+| Temporal | 305 / 321 (95.02%) | 298 / 321 (92.83%) |
+| Open-domain | 77 / 96 (80.21%) | 73 / 96 (76.04%) |
+| **Overall** | **1,460 / 1,540 (94.81%)** | **1,410 / 1,540 (91.56%)** |
 
 ---
 

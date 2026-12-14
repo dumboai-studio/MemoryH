@@ -65,14 +65,26 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 
 MemoryH 在 10 组英文对话中答对 **1,460/1,540 题（94.81%）**。2026 年 12 月 14 日的评测使用 [MemoryH `c511f56`](https://github.com/elloray/MemoryH/commit/c511f568fc7ac1b535b8ccfb0927f73d018f8c8d)，在 Apple M5 Max（128 GiB 统一内存）上为每组对话独立建库。
 
-| 题型 | 正确 / 总题数 | 准确率 |
-| --- | ---: | ---: |
-| 单跳 | 811 / 841 | 96.43% |
-| 多跳 | 267 / 282 | 94.68% |
-| 时间推理 | 305 / 321 | 95.02% |
-| 开放域 | 77 / 96 | 80.21% |
+| 系统 | 作答模型 | 裁判模型 | 正确 / 总题数 | 准确率 |
+| --- | --- | --- | ---: | ---: |
+| **MemoryH** | GPT-5.4（`medium`） | GPT-5.4，单次判分 | **1,460 / 1,540** | **94.81%** |
+| [Zep](https://www.getzep.com/research/memory-benchmarks/) | GPT-5.4（`medium`） | GPT-5.4 | 1,459 / 1,540 | 94.74% |
+| [Mem0 Platform（Top 200）](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/README.md#locomo) | 汇总未注明 | 汇总未注明 | 1,425 / 1,540 | 92.53% |
+| [ContextStream](https://www.contextstream.io/benchmarks) | Claude Opus 5.5 | GPT-4o-mini，三次多数表决 | 1,474 / 1,540 | 95.71% |
 
-本轮沿用 [Mem0 的 LoCoMo 提示词和评分规则](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py)，每题最多检索 200 条记忆，排除对抗题。GPT-5.4 以 `medium` 推理强度作答，每题平均输入 9,263 tokens。裁判也使用 GPT-5.4，以默认推理强度对每题判分一次。
+表中准确率按各方公布的正确题数计算，保留两位小数。各项目独立评测，检索配置和判分方式有所不同。
+
+本轮沿用 [Mem0 的 LoCoMo 提示词和评分规则](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py)，每题最多检索 200 条记忆，排除对抗题。作答时每题平均输入 9,263 tokens，裁判使用默认推理强度。
+
+**分题型对比**采用 [Mem0 公开的 Top 200 逐题记录](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/results/platform/locomo_results.json)。这份记录使用 GPT-5 作答和判分，共答对 1,410 题、答错 129 题，另有 1 条运行错误。上表引用的 Mem0 官方汇总为 1,425 题正确。
+
+| 题型 | MemoryH | Mem0 逐题记录 |
+| --- | ---: | ---: |
+| 单跳 | 811 / 841（96.43%） | 776 / 841（92.27%） |
+| 多跳 | 267 / 282（94.68%） | 263 / 282（93.26%） |
+| 时间推理 | 305 / 321（95.02%） | 298 / 321（92.83%） |
+| 开放域 | 77 / 96（80.21%） | 73 / 96（76.04%） |
+| **合计** | **1,460 / 1,540（94.81%）** | **1,410 / 1,540（91.56%）** |
 
 ---
 
