@@ -13,6 +13,7 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab.svg)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c3aed.svg)](#mcp-接入)
 [![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-95.2%25-16a34a.svg)](docs/benchmarks.md)
+[![LoCoMo](https://img.shields.io/badge/LoCoMo-94.81%25-16a34a.svg)](#locomo)
 
 [为什么选它](#为什么选-memoryh) · [核心指标](#核心指标) · [快速开始](#快速开始) · [架构与文档](#架构与文档)
 
@@ -41,6 +42,8 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 
 ## 核心指标
 
+### LongMemEval-S
+
 2026 年 12 月 14 日完成的 LongMemEval-S 评测在 **Apple M4（16 GiB 统一内存）** 上为 500 题逐题从空库建库并检索。按 [EverOS 评测协议](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml)，其中 492 题通过 OpenAI API 重新作答和判分，另 8 题的输入与配置完全一致，复用历史答案及判分。
 
 | 方案 | 检索与交付单元 | 作答模型 | 平均输入 Tokens | Overall | Task-Avg |
@@ -57,6 +60,19 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 - **M4 内核速度**：热读 P50 **0.33 µs** · 8 写者组提交 **1,410 req/s**（`SIGKILL` 零丢写）· 百万行冷启动 **0.28–0.75 s / 135 MiB** · 百万行 SQ8 精确扫描 **28.61 ms**（ARM NEON / x86 AVX2 & VNNI）· 并行单事实探针 **105 ms**。
 
 查看[本轮结果汇总](benchmarks/reports/longmemeval-s-20261214.json)和[完整评测与复现命令](docs/benchmarks.md)。
+
+### LoCoMo
+
+MemoryH 在 10 组英文对话中答对 **1,460/1,540 题（94.81%）**。2026 年 12 月 14 日的评测使用 [MemoryH `c511f56`](https://github.com/elloray/MemoryH/commit/c511f568fc7ac1b535b8ccfb0927f73d018f8c8d)，在 Apple M5 Max（128 GiB 统一内存）上为每组对话独立建库。
+
+| 题型 | 正确 / 总题数 | 准确率 |
+| --- | ---: | ---: |
+| 单跳 | 811 / 841 | 96.43% |
+| 多跳 | 267 / 282 | 94.68% |
+| 时间推理 | 305 / 321 | 95.02% |
+| 开放域 | 77 / 96 | 80.21% |
+
+本轮沿用 [Mem0 的 LoCoMo 提示词和评分规则](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py)，每题最多检索 200 条记忆，排除对抗题。GPT-5.4 以 `medium` 推理强度作答，每题平均输入 9,263 tokens。裁判也使用 GPT-5.4，以默认推理强度对每题判分一次。
 
 ---
 

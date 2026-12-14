@@ -13,6 +13,7 @@ Rust Crate (`memoryh`) · Python Bindings (`memoryh_store`) · Built-in MCP Serv
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab.svg)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c3aed.svg)](#mcp-server)
 [![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-95.2%25-16a34a.svg)](docs/benchmarks.md)
+[![LoCoMo](https://img.shields.io/badge/LoCoMo-94.81%25-16a34a.svg)](#locomo)
 
 [Why MemoryH](#why-memoryh) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture & Docs](#architecture--docs)
 
@@ -41,6 +42,8 @@ Giving AI agents reliable long-term memory usually means operating **Postgres + 
 
 ## Benchmarks
 
+### LongMemEval-S
+
 For the LongMemEval-S run completed on December 14, 2026, MemoryH rebuilt all 500 histories and ran retrieval locally on an **Apple M4 with 16 GiB of unified memory**. We used the [EverOS evaluation protocol](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml) and the OpenAI API to generate fresh answers and grades for 492 questions. For the other 8, we reused prior answers and grades because all inputs and settings matched exactly.
 
 | System | Retrieval & Delivery Unit | Reader Model | Avg Input Tokens | Overall | Task-Avg |
@@ -57,6 +60,19 @@ The systems use different reader models. Task-Avg gives equal weight to each of 
 - **Core engine speed on M4**: **0.33 µs** P50 hot read · **1,410 req/s** 8-writer group commit (zero loss on `SIGKILL`) · **0.28–0.75 s / 135 MiB** cold open on 1M rows · **28.61 ms** 1M × 1024-dim SQ8 scan (ARM NEON / x86 AVX2 & VNNI) · **105 ms** parallel single-fact probe.
 
 See the [run summary](benchmarks/reports/longmemeval-s-20261214.json) and [full results and reproduction commands](docs/benchmarks.md) (in Chinese).
+
+### LoCoMo
+
+MemoryH answered **1,460 of 1,540 questions correctly (94.81%)** across 10 English conversations. The December 14, 2026 run used [MemoryH `c511f56`](https://github.com/elloray/MemoryH/commit/c511f568fc7ac1b535b8ccfb0927f73d018f8c8d) on an Apple M5 Max with 128 GiB of unified memory. Each conversation had its own index.
+
+| Question type | Correct / total | Accuracy |
+| --- | ---: | ---: |
+| Single-hop | 811 / 841 | 96.43% |
+| Multi-hop | 267 / 282 | 94.68% |
+| Temporal | 305 / 321 | 95.02% |
+| Open-domain | 77 / 96 | 80.21% |
+
+We used the [Mem0 LoCoMo prompts and scoring rules](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py) with up to 200 retrieved memories per question, excluding adversarial questions. GPT-5.4 answered with `medium` reasoning and graded each answer once at the default reasoning setting. The reader averaged 9,263 input tokens per question.
 
 ---
 
