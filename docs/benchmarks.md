@@ -6,7 +6,7 @@
 
 ## 目录
 
-- [1. LongMemEval-S 端到端评测（94.6%）](#1-longmemeval-s-端到端评测946)
+- [1. LongMemEval-S 端到端评测（95.2%）](#1-longmemeval-s-端到端评测)
 - [2. 存储内核、向量扫描与推理微基准](#2-存储内核向量扫描与推理微基准)
 - [3. 评测软硬件环境与分阶段耗时](#3-评测软硬件环境与分阶段耗时)
 - [4. 专项基准与历史演进报告索引](#4-专项基准与历史演进报告索引)
@@ -14,9 +14,27 @@
 
 ---
 
-## 1. LongMemEval-S 端到端评测（94.6%）
+## 1. LongMemEval-S 端到端评测
 
-2026-12-11 在 Apple M5 Max（128 GiB）上实测提交 `42b0723`。MemoryH 使用 `CompactSq8` 检索，每题最多返回 20 条原始发言。GPT-5.6 Terra（`xhigh`）每题平均读入 4,908 tokens，由 `gpt-4o-mini-2024-07-18` 按 EverOS hybrid 规则判分。全部 500 题均重新作答和判分。
+### 2026-12-14 · Apple M4（16 GiB）· 476/500（95.2%）
+
+MemoryH 在原版 LongMemEval-S 上答对 **476/500** 题，六类准确率的算术平均值为 **96.5%**。评测从当时的工作区构建，留档的 96 个构建输入与提交 [`b2b65da`](https://github.com/elloray/MemoryH/commit/b2b65da97d1f619bd5fd6a43f01a7fbb0bf78163) 逐一匹配。[结果汇总](../benchmarks/reports/longmemeval-s-20261214.json)记录了数据集版本、可执行文件 SHA-256、模型配置和各项计数。
+
+| 单会话用户 | 单会话助手 | 单会话偏好 | 知识更新 | 时间推理 | 多会话综合 | 总分 | 六类宏平均 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 69/70 | 55/56 | 30/30 | 76/78 | 126/133 | 120/133 | **476/500（95.2%）** | **96.5%** |
+
+500 份隔离历史共 246,918 轮发言，**每题都从空库建库并重新检索**。常驻进程按题串行运行，使用 Qwen3.5-2B 拆问、Qwen3-Embedding-0.6B 编码、`CompactSq8` 存储。每题最多召回 128 条向量候选和 32 条 BM25 候选，经 Yuanbao 重排后最多返回 20 条原始发言。单题建库中位数为 44.87 秒，检索与重排中位数为 12.19 秒。检索失败 0 题，清点时跳过 13 个截断块，2 题回退到重排结果。
+
+**作答与判分**沿用 [EverOS 评测协议](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml) 的 `precise` 提示词和 `hybrid` 判分规则。GPT-5.6 Terra（`xhigh`）每题平均读入 4,908 tokens，裁判为 `gpt-4o-mini-2024-07-18`（温度 0，单次判分）。492 题重新作答和判分，答对 470 题。另 8 题的最终提示词、作答及判分配置与历史记录完全一致，判分输入也逐一匹配，复用历史答案和判分，答对 6 题。不同系统的作答模型有差异，端到端总分不能单独衡量检索优劣。
+
+在 470 道有标注证据的题中，前 5、10、20 条发言分别在 414、443、458 题上覆盖了全部标注会话，**All-Gold Recall@20 为 97.45%**。其中 469 题的前 20 条发言命中至少一个标注会话。另 30 道拒答题答对 26 道，计入端到端总分，计算召回率时排除。作答模板保留了原协议的说话人别名，其中拒答题的题号带有 `_abs` 后缀。
+
+为单独比较检索结果，我们用修改前文更新机制之前的本地版本重放了同一批日志。**500 题的前 20 条发言集合全部相同**，其中 498 题的顺序也相同。第 121 和 194 题出现换序。500 份历史均以追加写入为主，更正和撤回另见[独立重建与事务切分测试](context-consistency.md)。
+
+### 2026-12-11 · Apple M5 Max（128 GiB）· 473/500（94.6%）
+
+提交 `42b0723` 使用 `CompactSq8` 检索，每题最多返回 20 条原始发言。GPT-5.6 Terra（`xhigh`）每题平均读入 4,908 tokens，由 `gpt-4o-mini-2024-07-18` 按 EverOS hybrid 规则判分。全部 500 题均重新作答和判分。
 
 | 单会话用户 | 单会话助手 | 单会话偏好 | 知识更新 | 时间推理 | 多会话综合 | 总分 | 六类宏平均 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -77,7 +95,7 @@
 | **百万级精确向量扫描** | `1,000,000 × 1,024` 维（SQ8 + NEON + WAL 复算） | 热查中位数 **28.61 ms**（`19,999` 行 NEON 点积 **1.96 ms**） | 对比 FP32（`558.52 ms`）提速 **19.5×**，常驻向量仅 **1.05 GB**（FP32 `4.10 GB`），Top-16 **100% 一致** |
 | **封段快照冷启动** | `1M` 行 `MHIDX006` 合并映射恢复（`16 MiB` 段） | **0.28–0.75 s（`135 MiB` 物理内存）** | 相比早期 `.mhi`（`4.27 s / 2.78 GiB`）冷打开提速 **5.7–15×**，物理内存降低 **95%** |
 | **CPU / GPU 在线检索延迟** | CPU INT8 重排 / Metal `Q8_0` 快路径与早停 | CPU P50 **57.21 ms** · GPU 单事实快路径 **220 ms** · 早停 **1.98 s** | 快路径拆问 `0 ms`（编码 `29 ms` + 重排 `191 ms`）；清点快照筛选仅 **0.035 ms** |
-| **全链路多跳检索延迟** | LongMemEval-S 500 题（~492 轮/题） | P50 **9.31 s** · P95 **16.80 s**（500 题均返回检索结果） | 双路召回 P50 **2.3 ms**，交付块打包 P50 **37.0 ms** |
+| **全链路多跳检索延迟** | `44fa3eb` 的 LongMemEval-S 500 题（~492 轮/题） | P50 **9.31 s** · P95 **16.80 s**（500 题均返回检索结果） | 双路召回 P50 **2.3 ms**，交付块打包 P50 **37.0 ms** |
 
 ### 2026-12-04 本机对照
 
@@ -147,21 +165,30 @@ python3 -m unittest discover -s tests
 
 ### 5.2 LongMemEval-S 复现
 
-- **EverOS 协议 500 题端到端评测（94.2% 路线，常驻 Metal 进程 + 逐字交付块）**：
-  ```sh
-  export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-44fa3eb-repro"
-  uv run --script scripts/prepare-ggml.py
-  python3 benchmarks/suites/longmemeval/longmemeval-everos-retrieve.py --prepare-only
-  python3 benchmarks/suites/longmemeval/longmemeval-everos-supervise.py
-  # 实时查看评测进度面板（http://127.0.0.1:8766/everos）
-  python3 benchmarks/suites/longmemeval/longmemeval-progress.py --out target/lme-qwen-main --everos-out "$MEMORYH_EVEROS_OUT" --port 8766
-  ```
-
-**增量对照**。新运行默认把每题已关闭的原文库保存在 `target/longmemeval-history-snapshots`。首次检索会建库，此后从快照复制到各自的临时目录，校验文件摘要后重新检索。检索结果的 `snapshot_hit` 标记是否命中，`index_s` 包含本次建库或恢复的实际耗时。历史内容、编码权重或精度、分词器、写入格式和导入批次都参与兼容性检查。调整查询、重排或 Metal 微批大小可以共用快照。修改写入语义时同步更新评测脚本的 `history_writer_revision`。用 `MEMORYH_EVEROS_SNAPSHOTS` 指定共享目录，设为空串可测从空库写入的耗时。
-
-对照时将 `MEMORYH_EVEROS_BASELINE` 指向已有的评测输出目录。配置一致且同一题的最终阅读提示完全相同时，复用该题的作答。判分还要求作答文本一致。已有作答但缺少判分时只调用裁判。复用数记录在 `score.json`，复用的文件保留来源及原始 token 用量。运行示例：
+以下命令使用常驻 Metal 进程与 `CompactSq8`，从空库运行 500 题。请选择新的输出目录。最后一条命令会调用 OpenAI API 作答和判分并产生费用，评测脚本从本机的 `~/.config/memoryh/longmemeval-api-key` 读取密钥。如有历史结果，可在运行前按下文配置 `MEMORYH_EVEROS_BASELINE` 以复用完全匹配的记录。
 
 ```sh
+export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-b2b65da-repro"
+export MEMORYH_EVEROS_SNAPSHOTS=""
+export MEMORYH_VECTOR_STORAGE=compact_sq8
+uv run --script scripts/prepare-ggml.py --precision q8_0
+python3 benchmarks/suites/longmemeval/longmemeval-everos-retrieve.py --prepare-only
+python3 benchmarks/suites/longmemeval/longmemeval-everos-supervise.py
+```
+
+在仓库根目录另开一个终端，把下面的路径设为同一输出目录。打开脚本打印的本机地址并在末尾加上 `everos`（即 `/everos` 页面）。评测结束后也可以单独启动看板读取已有结果，无需再次作答或判分。
+
+```sh
+out="$PWD/target/lme-s-everos-b2b65da-repro"
+python3 benchmarks/suites/longmemeval/longmemeval-progress.py --out "$out" --everos-out "$out" --port 0
+```
+
+**增量对照**可以复用建库快照。未设置 `MEMORYH_EVEROS_SNAPSHOTS` 时，新运行默认把每题已关闭的原文库保存在 `target/longmemeval-history-snapshots`。首次检索会建库，此后从快照复制到各自的临时目录，校验文件摘要后重新检索。检索结果的 `snapshot_hit` 标记是否命中，`index_s` 包含本次建库或恢复的实际耗时。历史内容、编码权重或精度、分词器、写入格式和导入批次都参与兼容性检查。调整查询、重排或 Metal 微批大小可以共用快照。修改写入语义时同步更新评测脚本的 `history_writer_revision`。用 `MEMORYH_EVEROS_SNAPSHOTS` 指定共享目录，设为空串可测从空库写入的耗时。
+
+对照时将 `MEMORYH_EVEROS_BASELINE` 指向已有的评测输出目录。配置一致且同一题的最终阅读提示完全相同时，复用该题的作答。判分还要求作答文本一致。已有作答但缺少判分时只调用裁判。复用数记录在 `score.json`，复用的文件保留来源及原始 token 用量。以下示例恢复默认快照目录，并将历史输出作为对照基线。
+
+```sh
+unset MEMORYH_EVEROS_SNAPSHOTS
 export MEMORYH_EVEROS_BASELINE="$PWD/target/lme-s-everos-20261201-44fa3eb"
 export MEMORYH_EVEROS_OUT="$PWD/target/lme-s-everos-comparison"
 python3 benchmarks/suites/longmemeval/longmemeval-everos-supervise.py

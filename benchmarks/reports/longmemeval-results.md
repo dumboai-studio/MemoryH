@@ -75,4 +75,4 @@ LongMemEval-S 作者发布了数据和评分代码。公开项目各自报告结
 
 三条问答路线共 1,500 个独立作答与判分结果。按 API 返回的 token 用量和公开单价估算 US$54.76。准确率取自单次运行，模型响应可能有运行间波动。本轮范围是检索质量和问答准确率。 [GPT-4o 定价](https://developers.openai.com/api/docs/models/gpt-4o)
 
-[检索逐题结果](../artifacts/longmemeval-predictions.jsonl) · [问答逐题结果](../artifacts/longmemeval-qa-top5.jsonl) · [复现命令](../../docs/benchmarks.md#1-longmemeval-s-端到端评测942)
+[检索逐题结果](../artifacts/longmemeval-predictions.jsonl) · [问答逐题结果](../artifacts/longmemeval-qa-top5.jsonl) · [复现命令](../../docs/benchmarks.md#52-longmemeval-s-复现)
