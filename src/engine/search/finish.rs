@@ -31,8 +31,13 @@ impl Search<'_> {
         let rerank_queries = self.rerank_queries;
         let mut bridge_read = Duration::ZERO;
         if plan.intent == QueryIntent::Lookup {
-            let heads = self.read.heads;
-            let extra = evidence::lookup_bridges(&mut order, &records, heads, &direct, &aspects, k);
+            let head = |key: &str| {
+                self.read
+                    .heads
+                    .get(key)
+                    .filter(|id| self.read.raw.matches_filter(id, &context.filter))
+            };
+            let extra = evidence::lookup_bridges(&mut order, &records, head, &direct, &aspects, k);
             if !extra.is_empty() {
                 let read = Instant::now();
                 records.extend(self.engine.store.recalled_records(&extra)?);
@@ -55,7 +60,7 @@ impl Search<'_> {
         }
         let mut relevance = effective_scores(&direct, &aspects);
         relevance.resize(records.len(), f32::NEG_INFINITY);
-        order.retain(|&i| groups.contains_key(&pool.ids[i]) || context.visible(&records[i]));
+        order.retain(|&i| groups.contains_key(&pool.ids[i]) || self.read.visible(&records[i]));
         if mode == EvidenceMode::OriginalsOnly && !rollups.is_empty() {
             let since = Instant::now();
             let missing = evidence::missing_rollup_originals(&rollups, &pool.ids, &relevance);
@@ -63,7 +68,7 @@ impl Search<'_> {
                 // Only winning cards need a materialized representative for clusters
                 // with no original in the scoring pool. These incur zero new model pairs.
                 for r in self.engine.store.recalled_records(&missing)? {
-                    if context.visible(&r) {
+                    if self.read.visible(&r) {
                         pool.ids.push(r.memory.id.clone());
                         records.push(r);
                         relevance.push(f32::NEG_INFINITY);
@@ -126,7 +131,7 @@ impl Search<'_> {
         .build(
             &records,
             &order[..order.len().min(k)],
-            |ids| self.engine.store.recalled_records(ids),
+            |ids| self.read.originals(ids),
             self.question,
             &plan.keywords,
         )?;
@@ -156,6 +161,7 @@ impl Search<'_> {
             recall_lanes: pool.lanes,
             vector: pool.vector_time,
             recomputed_vectors: pool.recomputed_vectors,
+            scoped_vectors: pool.scoped_vectors,
             recompute_time: pool.recompute_time,
             rerank: start.elapsed().saturating_sub(
                 bridge_read + self.profile.follow_up_time + hop_retrieval + delivery_time,

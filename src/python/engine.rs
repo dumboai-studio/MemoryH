@@ -1,13 +1,13 @@
 use super::{Write, annotated, compaction_stats, python_error};
 use crate::engine::{
-    EmbeddingAdapter, EngineModels, EvidenceMode, FP16_MARKER, MemoryEngine, QueryContext,
-    RerankAdapter,
+    EmbeddingAdapter, EngineModels, EvidenceMode, MemoryEngine, QueryContext, RerankAdapter,
+    embedding_from_env,
     llm::{CompletionError, LlmAdapter, LlmRole, ResourceKind, StructuredRequest},
-    session_date,
+    parse_question_date,
 };
 use crate::{Mutation, Options};
 use pyo3::{
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
     types::PyDict,
 };
@@ -116,10 +116,50 @@ impl PyMemoryEngine {
     }
 }
 
+// Keep the public keyword-only names, types and defaults together. Check
+// unknown keys before extracting values in declaration order, like PyO3.
+macro_rules! keyword_args {
+    ($method:expr, $args:ident, $($name:ident: $ty:ty = $default:expr),+ $(,)?) => {
+        $(let mut $name = None;)+
+        for (key, value) in $args.into_iter().flat_map(|d| d.iter()) {
+            match key.extract::<&str>()? {
+                $(stringify!($name) => $name = Some(value),)+
+                other => return Err(PyTypeError::new_err(format!(
+                    "MemoryEngine.{}() got an unexpected keyword argument '{other}'", $method
+                ))),
+            }
+        }
+        $(let $name: $ty = match &$name {
+            Some(value) => argument(stringify!($name), value)?,
+            None => $default,
+        };)+
+    };
+}
+
+fn argument<'a, 'py, T: FromPyObject<'a, 'py>>(
+    name: &str,
+    value: &'a Bound<'py, PyAny>,
+) -> PyResult<T> {
+    value.extract::<T>().map_err(|error| {
+        let error: PyErr = error.into();
+        let py = value.py();
+        if error.get_type(py).is(py.get_type::<PyTypeError>()) {
+            let named = PyTypeError::new_err(format!("argument '{name}': {}", error.value(py)));
+            named.set_cause(py, error.cause(py));
+            named
+        } else {
+            error
+        }
+    })
+}
+
 #[pymethods]
 impl PyMemoryEngine {
     #[new]
-    #[pyo3(signature=(path,encoder,reranker,runtime,threads=4,*,callbacks=None,cache_bytes=None,segment_bytes=None,embedding_space=None,embedding_dimension=1024,rerank_family="yuanbao",rerank_concurrency=1,vector_storage="fp32"))]
+    #[pyo3(
+        signature = (path, encoder, reranker, runtime, threads=4, **options),
+        text_signature = r#"(path, encoder, reranker, runtime, threads=4, *, callbacks=None, cache_bytes=None, segment_bytes=None, embedding_space=None, embedding_dimension=1024, rerank_family="yuanbao", rerank_concurrency=1, vector_storage="fp32")"#
+    )]
     fn new(
         py: Python<'_>,
         path: PathBuf,
@@ -127,28 +167,37 @@ impl PyMemoryEngine {
         reranker: PathBuf,
         runtime: PathBuf,
         threads: usize,
-        callbacks: Option<&Bound<'_, PyDict>>,
-        cache_bytes: Option<usize>,
-        segment_bytes: Option<u64>,
-        embedding_space: Option<String>,
-        embedding_dimension: usize,
-        rerank_family: &str,
-        rerank_concurrency: usize,
-        vector_storage: &str,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let mut options = Options::default()
+        keyword_args!("__new__", options,
+            callbacks: Option<Bound<'_, PyDict>> = None,
+            cache_bytes: Option<usize> = None,
+            segment_bytes: Option<u64> = None,
+            embedding_space: Option<String> = None,
+            embedding_dimension: usize = 1024,
+            rerank_family: &str = "yuanbao",
+            rerank_concurrency: usize = 1,
+            vector_storage: &str = "fp32",
+        );
+        let mut storage = Options::default()
             .with_vector_storage(vector_storage.parse().map_err(PyValueError::new_err)?);
         if let Some(size) = cache_bytes {
-            options.cache_bytes = size;
+            storage.cache_bytes = size;
         }
         if let Some(size) = segment_bytes {
-            options.segment_bytes = size;
+            storage.segment_bytes = size;
         }
-        if embedding_dimension == 0 || (embedding_dimension != 1024 && embedding_space.is_none()) {
+        if embedding_dimension == 0 {
             return Err(PyValueError::new_err(
-                "set a positive dimension and an embedding_space for a custom space",
+                "embedding_dimension must be positive",
             ));
         }
+        // An omitted dimension must not override a custom HTTP dimension.
+        let explicit_dimension = options
+            .map(|opts| opts.contains("embedding_dimension"))
+            .transpose()?
+            .unwrap_or(false)
+            .then_some(embedding_dimension);
         let (yuanbao, probability) = match rerank_family {
             "yuanbao" => (true, false),
             "log_odds" => (false, false),
@@ -165,7 +214,7 @@ impl PyMemoryEngine {
         let (mut embedding, mut rerank) = (None, None);
         let mut overrides = Vec::new();
         let mut default = None;
-        for (key, val) in callbacks.into_iter().flat_map(|callbacks| callbacks.iter()) {
+        for (key, val) in callbacks.iter().flat_map(|callbacks| callbacks.iter()) {
             let name = key.extract::<String>()?;
             let (resource, callback) = val.extract::<(String, Py<PyAny>)>()?;
             let resource = match resource.as_str() {
@@ -179,7 +228,7 @@ impl PyMemoryEngine {
             let adapter = PythonAdapter {
                 resource,
                 callback,
-                marker: embedding_space.as_deref().unwrap_or(FP16_MARKER).into(),
+                marker: embedding_space.clone().unwrap_or_default(),
                 dimension: embedding_dimension,
                 yuanbao,
                 probability,
@@ -187,6 +236,11 @@ impl PyMemoryEngine {
             };
             match name.as_str() {
                 "embedding" => {
+                    if adapter.marker.is_empty() {
+                        return Err(PyValueError::new_err(
+                            "an embedding callback requires embedding_space. Use memoryh_store.FP16_MARKER only for compatible Qwen FP16 vectors",
+                        ));
+                    }
                     embedding =
                         Some(std::sync::Arc::new(adapter) as std::sync::Arc<dyn EmbeddingAdapter>)
                 }
@@ -202,6 +256,9 @@ impl PyMemoryEngine {
             }
         }
         py.detach(move || {
+            if embedding.is_none() && (embedding_space.is_some() || explicit_dimension.is_some()) {
+                embedding = embedding_from_env(embedding_space.as_deref(), explicit_dimension)?;
+            }
             let models = EngineModels::load_with_adapters(
                 &encoder, &reranker, &runtime, threads, None, embedding, rerank,
             )?;
@@ -212,7 +269,7 @@ impl PyMemoryEngine {
             for (role, adapter) in overrides {
                 router = router.with_role(role, adapter);
             }
-            MemoryEngine::open(path, options, models.with_llm_router(router))
+            MemoryEngine::open(path, storage, models.with_llm_router(router))
                 .map(|store| Self(Some(store)))
         })
         .map_err(python_error)
@@ -287,19 +344,18 @@ impl PyMemoryEngine {
         py.detach(|| store.apply(&[Mutation::Retract { key, expected_id }]))
             .map_err(python_error)
     }
-    #[pyo3(signature=(question,k=None,*,question_date=None, namespace=None, tags=None, as_of_ms=None))]
+    #[pyo3(
+        signature = (question, k=None, **scope),
+        text_signature = "($self, question, k=None, *, question_date=None, namespace=None, tags=None, as_of_ms=None)"
+    )]
     fn search(
         &self,
         py: Python<'_>,
         question: &str,
         k: Option<usize>,
-        question_date: Option<&str>,
-        namespace: Option<String>,
-        tags: Option<Vec<String>>,
-        as_of_ms: Option<i64>,
+        scope: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Vec<(String, String, String)>> {
-        let store = self.store()?;
-        let context = dated_context(question_date, namespace, tags, as_of_ms)?;
+        let (store, context) = self.scoped_query("search", scope)?;
         py.detach(|| {
             store
                 .retrieve_profiled_with_context(question, k, &context)
@@ -314,20 +370,19 @@ impl PyMemoryEngine {
         .map_err(python_error)
     }
     /// Budgeted reader evidence with immutable source and anchor IDs.
-    #[pyo3(signature=(question,k=None,*,question_date=None,hybrid=false, namespace=None,tags=None,as_of_ms=None))]
+    #[pyo3(
+        signature = (question, k=None, *, hybrid=false, **scope),
+        text_signature = "($self, question, k=None, *, question_date=None, hybrid=False, namespace=None, tags=None, as_of_ms=None)"
+    )]
     fn search_blocks(
         &self,
         py: Python<'_>,
         question: &str,
         k: Option<usize>,
-        question_date: Option<&str>,
         hybrid: bool,
-        namespace: Option<String>,
-        tags: Option<Vec<String>>,
-        as_of_ms: Option<i64>,
+        scope: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Vec<Py<PyDict>>> {
-        let store = self.store()?;
-        let context = dated_context(question_date, namespace, tags, as_of_ms)?;
+        let (store, context) = self.scoped_query("search_blocks", scope)?;
         let mode = if hybrid {
             EvidenceMode::Hybrid
         } else {
@@ -359,24 +414,37 @@ impl PyMemoryEngine {
     }
 }
 
-fn dated_context(
-    date: Option<&str>,
-    namespace: Option<String>,
-    tags: Option<Vec<String>>,
-    as_of_ms: Option<i64>,
-) -> PyResult<QueryContext> {
-    let question_date = date
-        .map(|s| session_date(s).ok_or_else(|| PyValueError::new_err("invalid question_date")))
-        .transpose()?;
-    Ok(QueryContext {
-        question_date,
-        filter: crate::MemoryFilter {
-            namespace,
-            tags: tags.unwrap_or_default(),
-        },
-        as_of_ms,
-        ..Default::default()
-    })
+impl PyMemoryEngine {
+    fn scoped_query(
+        &self,
+        method: &str,
+        scope: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<(&MemoryEngine, QueryContext)> {
+        keyword_args!(method, scope,
+            question_date: Option<&str> = None,
+            namespace: Option<String> = None,
+            tags: Option<Vec<String>> = None,
+            as_of_ms: Option<i64> = None,
+        );
+        let store = self.store()?;
+        let question_date = question_date
+            .map(|s| {
+                parse_question_date(s).ok_or_else(|| {
+                    PyValueError::new_err("invalid question_date, expected YYYY-MM-DD")
+                })
+            })
+            .transpose()?;
+        let context = QueryContext {
+            question_date,
+            filter: crate::MemoryFilter {
+                namespace,
+                tags: tags.unwrap_or_default(),
+            },
+            as_of_ms,
+            ..Default::default()
+        };
+        Ok((store, context))
+    }
 }
 
 impl Drop for PyMemoryEngine {

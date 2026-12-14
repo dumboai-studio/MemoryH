@@ -8,7 +8,7 @@ mod inference;
 mod metadata;
 #[cfg(feature = "python")]
 mod python;
-pub use metadata::MemoryMeta;
+pub use metadata::{DERIVED_KEY_PREFIX, MemoryMeta, validate_original_key};
 mod retrieval;
 mod storage;
 
@@ -19,9 +19,23 @@ pub use retrieval::{
     TreeLayout, query_variants,
 };
 pub(crate) use storage::embedding_values;
-pub use storage::{CacheStats, CompactionStats, RevisionCursor, SharedStore, Store};
+#[cfg(any(feature = "engine", feature = "mcp"))]
+pub use storage::migration;
+pub use storage::{
+    CacheStats, CompactionOptions, CompactionStats, RevisionCursor, SharedStore, Store,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Optional context for a ranked query. Both ranked and recent records obey
+/// the same namespace, required tags, excluded tag and (in Engine) date limits.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TaggedContext<'a> {
+    /// Pull the latest N active writes per tag, in the order listed.
+    pub recent: &'a [(&'a str, usize)],
+    /// Exclude this tag before scoring, including from session context.
+    pub exclude_tag: Option<&'a str>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -63,6 +77,16 @@ pub enum Mutation {
     Replace { expected_id: String, memory: Memory },
     /// Make a key invisible to current reads, keeping prior versions readable.
     Retract { key: String, expected_id: String },
+}
+
+impl Mutation {
+    /// Logical key written or retracted by this mutation.
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Self::Put(m) | Self::Replace { memory: m, .. } => &m.key,
+            Self::Retract { key, .. } => key,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

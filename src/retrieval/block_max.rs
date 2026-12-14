@@ -1,6 +1,6 @@
 //! Upper bounds over aligned document-number ranges let sealed BM25 queries skip
 //! whole posting slices. Strict cutoff comparisons preserve lexical tie breaking.
-use super::{Posting, PostingList, RetrievalIndex};
+use super::{Posting, PostingList, RetrievalIndex, filter::LexicalScope};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
@@ -14,6 +14,7 @@ const DOCS: u64 = 128;
 
 pub(super) struct Bounds {
     page: u64,
+    documents: u128,
     start: usize,
     end: usize,
     frequency: u32,
@@ -26,6 +27,9 @@ pub(super) fn bounds(hits: &[Posting]) -> Vec<Bounds> {
     for slice in hits.chunk_by(|a, b| a.doc / DOCS == b.doc / DOCS) {
         result.push(Bounds {
             page: slice[0].doc / DOCS,
+            documents: slice
+                .iter()
+                .fold(0, |bits, hit| bits | 1 << (hit.doc % DOCS)),
             start,
             end: start + slice.len(),
             frequency: slice.iter().map(|p| p.frequency).max().unwrap(),
@@ -62,14 +66,58 @@ impl PostingList {
     }
 }
 
-pub(super) fn score_selected(
-    terms: &[Term<'_>],
-    docs: &[u64],
-    avg: f64,
-    include: impl Fn(u64) -> bool,
-) -> HashMap<u64, f64> {
+impl Term<'_> {
+    pub fn live(&self) -> usize {
+        self.body.map_or(0, |list| list.live) + self.inherited.map_or(0, |hits| hits.len())
+    }
+
+    fn contains(&self, n: u64) -> bool {
+        self.inherited.is_some_and(|hits| hits.contains_key(&n))
+            || self.body.is_some_and(|list| list.find(n).is_some())
+    }
+
+    /// Count a document at most once. Inheritance already excludes terms
+    /// present in the body. Stale sealed postings need the live mask too.
+    pub fn document_frequency(&self, index: &RetrievalIndex, scope: &LexicalScope) -> usize {
+        if !scope.restricted() {
+            return self.live();
+        }
+        if let Some(selected) = &scope.selected
+            && self.live() > selected.len() * 32
+        {
+            return selected.iter().filter(|&&n| self.contains(n)).count();
+        }
+        let mut count = self
+            .inherited
+            .into_iter()
+            .flat_map(|hits| hits.keys())
+            .filter(|&&n| scope.contains(n))
+            .count();
+        let Some(list) = self.body else { return count };
+        count += list.hits.iter().filter(|p| scope.contains(p.doc)).count();
+        for run in std::iter::successors(list.frozen.as_deref(), |r| r.previous.as_deref()) {
+            let hits = run.hits.as_slice();
+            if hits.len() < 2048 {
+                count += hits
+                    .iter()
+                    .filter(|p| scope.contains(p.doc) && index.names.contains_key(&p.doc))
+                    .count();
+            } else {
+                for block in run.bounds.get_or_init(|| bounds(hits)) {
+                    let bits = block.documents & scope.mask(block.page);
+                    if bits != 0 {
+                        count += (bits & index.names.live_mask(block.page)).count_ones() as usize;
+                    }
+                }
+            }
+        }
+        count
+    }
+}
+
+pub(super) fn score_selected(terms: &[Term<'_>], docs: &[u64], avg: f64) -> HashMap<u64, f64> {
     let mut scores = HashMap::new();
-    for &doc in docs.iter().filter(|&&id| include(id)) {
+    for &doc in docs {
         for term in terms {
             let score = if let Some(len) = term.inherited.and_then(|m| m.get(&doc)) {
                 inherited_score(term.idf, *len, avg)
@@ -100,11 +148,14 @@ pub(super) fn search(
     terms: &[Term<'_>],
     limit: usize,
     avg: f64,
-    include: impl Fn(u64) -> bool,
+    scope: &LexicalScope,
 ) -> HashMap<u64, f64> {
     let mut pages = BTreeMap::<u64, Page>::new();
     for term in terms {
         for (&id, &len) in term.inherited.into_iter().flatten() {
+            if !scope.contains(id) {
+                continue;
+            }
             let score = inherited_score(term.idf, len, avg);
             let page = pages.entry(id / DOCS).or_default();
             page.upper += score;
@@ -114,6 +165,9 @@ pub(super) fn search(
             continue;
         };
         for hit in &body.hits {
+            if !scope.contains(hit.doc) {
+                continue;
+            }
             let score = bm25(term.idf, hit.frequency, hit.length, avg);
             let page = pages.entry(hit.doc / DOCS).or_default();
             page.upper += score;
@@ -123,6 +177,9 @@ pub(super) fn search(
         for run in std::iter::successors(body.frozen.as_deref(), |r| r.previous.as_deref()) {
             let hits = run.hits.as_slice();
             for block in run.bounds.get_or_init(|| bounds(hits)) {
+                if block.documents & scope.mask(block.page) == 0 {
+                    continue;
+                }
                 let page = pages.entry(block.page).or_default();
                 page.upper += bm25(term.idf, block.frequency, block.min_length, avg);
                 page.parts.push(Contribution::Slice(
@@ -150,13 +207,13 @@ pub(super) fn search(
         for part in page.parts {
             match part {
                 Contribution::Point(id, score) => {
-                    if include(id) {
-                        *scores.entry(id).or_default() += score;
-                    }
+                    *scores.entry(id).or_default() += score;
                 }
                 Contribution::Slice(hits, idf, retired) => {
                     for hit in hits {
-                        if include(hit.doc) && (!retired || index.names.contains_key(&hit.doc)) {
+                        if scope.contains(hit.doc)
+                            && (!retired || index.names.contains_key(&hit.doc))
+                        {
                             *scores.entry(hit.doc).or_default() +=
                                 bm25(idf, hit.frequency, hit.length, avg);
                         }
@@ -180,6 +237,113 @@ pub(super) fn search(
 #[cfg(test)]
 mod tests {
     use crate::{Memory, Mutation, Options, Store};
+
+    #[test]
+    fn scoped_bm25_matches_independent_corpora_across_seals_and_retirements() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = Options {
+            segment_bytes: 256,
+            ..Default::default()
+        };
+        let mut store = Store::open(dir.path(), options.clone())?;
+        let rows: Vec<_> = (0..2560)
+            .map(|i| {
+                let id = format!("note{i:04}");
+                let mut tags = Vec::new();
+                if i % 3 != 0 {
+                    tags.push("work".into());
+                }
+                if i % 7 == 0 {
+                    tags.push("project".into());
+                }
+                if i % 5 == 0 {
+                    tags.push("preference".into());
+                }
+                Memory {
+                    id: id.clone(),
+                    key: id,
+                    body: format!(
+                        "popular {} {} {}",
+                        "orchard ".repeat(i % 4),
+                        if i % 11 == 0 { "harbor" } else { "field" },
+                        "mail ".repeat(i % 13)
+                    ),
+                    ..Default::default()
+                }
+                .with_metadata(crate::MemoryMeta {
+                    namespace: (i % 2 == 0).then(|| "mine".into()),
+                    tags,
+                    timestamp_ms: Some(i as i64),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let check = |store: &Store, retired: bool| -> crate::Result<()> {
+            for namespace in [None, Some("mine")] {
+                for tags in [vec![], vec!["work"], vec!["work", "project"]] {
+                    let filter = crate::MemoryFilter {
+                        namespace: namespace.map(str::to_owned),
+                        tags: tags.into_iter().map(str::to_owned).collect(),
+                    };
+                    let mut view = store.index.retrieval.clone();
+                    crate::RetrievalIndex::exclude_tag(&mut view, "preference");
+                    #[cfg(feature = "engine")]
+                    let view = view.for_query(
+                        &crate::engine::QueryContext {
+                            filter: filter.clone(),
+                            as_of_ms: Some(1850),
+                            ..Default::default()
+                        },
+                        None,
+                    );
+                    let mut reference = crate::RetrievalIndex::default();
+                    for (i, m) in rows.iter().enumerate() {
+                        let meta = m.meta.as_deref().unwrap();
+                        if (retired && i % 17 == 0)
+                            || i % 5 == 0
+                            || (cfg!(feature = "engine") && i > 1850)
+                            || meta.namespace != filter.namespace
+                            || !filter.tags.iter().all(|t| meta.tags.contains(t))
+                        {
+                            continue;
+                        }
+                        reference.insert(&m.id, &m.key, &m.body, None);
+                    }
+                    let scope = view.lexical_scope(&filter);
+                    assert_eq!(
+                        (scope.count, scope.terms),
+                        (reference.count, reference.total_terms)
+                    );
+                    for query in ["popular", "orchard harbor", "field mail harbor popular"] {
+                        for k in [1, 37, 3000] {
+                            let actual = view.lexical_scores_matching(query, k, &scope)?;
+                            let expected = reference.lexical_scores(query, k)?;
+                            assert_eq!(
+                                actual, expected,
+                                "query={query} filter={filter:?} retired={retired} k={k}"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        store.apply(&rows.iter().cloned().map(Mutation::Put).collect::<Vec<_>>())?;
+        check(&store, false)?;
+        store.apply(
+            &rows
+                .iter()
+                .step_by(17)
+                .map(|m| Mutation::Retract {
+                    key: m.key.clone(),
+                    expected_id: m.id.clone(),
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        check(&store, true)?;
+        drop(store);
+        check(&Store::open(dir.path(), options)?, true)
+    }
 
     #[test]
     fn sparse_point_scores_match_scans_for_live_and_sealed_terms() -> crate::Result<()> {
@@ -220,16 +384,14 @@ mod tests {
                 std::borrow::Cow::Borrowed(store.index.retrieval.as_ref()),
                 &filter,
             );
-            let docs = view.facets.sparse_docs(&filter, view.count).unwrap();
-            let include = |n| view.facets.contains(n, &filter);
+            let mut scan_scope = view.lexical_scope(&filter);
+            let point_scope = view.lexical_scope(&filter);
+            assert!(scan_scope.selected.take().is_some());
             for q in ["popular", "popular common", "popular orchid", "rare common"] {
                 for k in [1, 3, 10] {
-                    let scan = view.lexical_scores_matching(q, k, None, include)?;
+                    let scan = view.lexical_scores_matching(q, k, &scan_scope)?;
                     assert!(!scan.is_empty());
-                    assert_eq!(
-                        view.lexical_scores_matching(q, k, Some(&docs), include)?,
-                        scan
-                    );
+                    assert_eq!(view.lexical_scores_matching(q, k, &point_scope)?, scan);
                     assert_eq!(
                         view.lexical_filtered(q, k, &filter)?,
                         scan.iter().map(|p| p.0).collect::<Vec<_>>()

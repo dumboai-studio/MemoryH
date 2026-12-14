@@ -358,7 +358,10 @@ fn query_variants(question: &str) -> Vec<String> {
 fn memoryh_store(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyStore>()?;
     #[cfg(feature = "engine")]
-    module.add_class::<engine::PyMemoryEngine>()?;
+    {
+        module.add_class::<engine::PyMemoryEngine>()?;
+        module.add("FP16_MARKER", crate::engine::FP16_MARKER)?;
+    }
     module.add_function(wrap_pyfunction!(query_variants, module)?)?;
     Ok(())
 }

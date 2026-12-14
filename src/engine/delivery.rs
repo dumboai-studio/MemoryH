@@ -266,8 +266,8 @@ impl Delivery<'_> {
                 if fetched_opener && (cost > 160 || matches!(role, Some("assistant" | "system"))) {
                     continue;
                 }
-                let is_opener = fetched_opener
-                    || (n == 0 && !matches!(role, Some("assistant" | "system")));
+                let is_opener =
+                    fetched_opener || (n == 0 && !matches!(role, Some("assistant" | "system")));
                 let dense = drafts[groups[rank]].anchors.len() >= 3;
                 let close_opener = is_opener && anchor_turns[rank].is_some_and(|t| t <= 12);
                 let tier = match (cost <= 160, bridge, is_opener) {

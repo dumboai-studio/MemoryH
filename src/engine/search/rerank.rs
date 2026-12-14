@@ -194,7 +194,6 @@ impl Search<'_> {
             pool,
             records,
             expansion,
-            probe_scores,
             ..
         } = candidates;
         let Admission {
@@ -212,17 +211,7 @@ impl Search<'_> {
             .iter()
             .map(|q| context.query(q))
             .collect();
-        let mut direct: Vec<_> = pool
-            .ids
-            .iter()
-            .map(|id| {
-                probe_scores
-                    .as_ref()
-                    .and_then(|scores| scores.get(id))
-                    .copied()
-                    .unwrap_or(f32::NEG_INFINITY)
-            })
-            .collect();
+        let mut direct = vec![f32::NEG_INFINITY; candidate_count];
         self.profile.first_pass_rerank_calls = usize::from(self.profile.probe_pairs != 0);
         let mut aspect_scores = Vec::new();
         let admitted = &coarse[..coarse.len().min(*limit)];
@@ -245,9 +234,6 @@ impl Search<'_> {
         };
         let extra = &coarse[admitted.len()..coarse.len().min(ceiling)];
         for (stage, wave) in [first, tail.as_slice(), extra].into_iter().enumerate() {
-            if self.profile.probe_accepted {
-                break;
-            }
             if wave.is_empty() {
                 continue;
             }
@@ -281,7 +267,7 @@ impl Search<'_> {
             if stage == 0 {
                 add_aspect_pairs(&mut pairs, scopes, &questions[1..]);
             }
-            self.profile.first_pass_rerank_calls += usize::from(!pairs.is_empty());
+            let scored_before = self.scoring.pairs;
             let mut scores = self.engine.models.reranker.score_timed(
                 &pairs,
                 &document,
@@ -290,10 +276,17 @@ impl Search<'_> {
                 &mut self.scoring,
                 &mut self.memo,
             )?;
-            self.profile.direct_pairs += wave.len();
+            // Count each logical wave, including a tail that happens to
+            // contain repeated text. A fully reused probe is the first wave.
+            self.profile.first_pass_rerank_calls += usize::from(
+                stage != 0 || self.profile.probe_pairs == 0 || self.scoring.pairs > scored_before,
+            );
             if stage == 0 {
+                // Before the first formal wave the memo contains only speculative work.
+                self.profile.probe_accepted = self.scoring.memo_hits > 0;
                 aspect_scores = scores.split_off(wave.len());
             }
+            self.profile.direct_pairs += wave.len();
             for (&i, score) in wave.iter().zip(scores) {
                 direct[i] = score;
             }

@@ -1,3 +1,4 @@
+pub(crate) mod binding;
 mod cache;
 pub(crate) mod checkpoint;
 pub(crate) mod format;
@@ -8,6 +9,8 @@ pub(crate) use history::Locations;
 mod index;
 mod journal;
 pub(crate) mod log;
+#[cfg(any(feature = "engine", feature = "mcp"))]
+pub mod migration;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,9 +39,26 @@ pub struct Store {
     pub(super) vector_storage: VectorStorage,
 }
 
-enum CompactionScope {
-    All,
-    Sealed { keep_recent_fp32: usize },
+/// Vector compaction runs as one writer operation. Retention is counted after
+/// the optional rotation, so a newly sealed tail is the newest sealed segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactionOptions {
+    pub rotate_active: bool,
+    pub keep_recent_fp32: usize,
+}
+
+impl CompactionOptions {
+    const ALL: Self = Self {
+        rotate_active: true,
+        keep_recent_fp32: 0,
+    };
+
+    fn sealed(keep_recent_fp32: usize) -> Self {
+        Self {
+            rotate_active: false,
+            keep_recent_fp32,
+        }
+    }
 }
 
 pub(super) struct RecordReader {
@@ -105,37 +125,49 @@ impl Store {
         self.vector_storage
     }
 
+    /// True for a store with vectors or an Engine binding, including a newly
+    /// bound empty directory. Model-free clients can use this while holding
+    /// the directory lock, before deciding whether to offer writes.
+    pub fn has_embedding_space(&self) -> bool {
+        self.log.model_bound || self.index.retrieval.dimension.is_some()
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn mark_model_bound(&mut self) {
+        self.log.model_bound = true;
+    }
+
     /// Strip raw FP32 vectors from cold sealed WAL segments into compact SQ8
     /// format, keeping the most recent `keep_recent_fp32` sealed segments (and
     /// the active tail) untouched.
     pub fn compact_sealed_vectors(&mut self, keep_recent_fp32: usize) -> Result<CompactionStats> {
-        self.compact(CompactionScope::Sealed { keep_recent_fp32 }, || {})
+        self.compact_vectors_with(CompactionOptions::sealed(keep_recent_fp32))
     }
 
     /// Rotate the active segment if non-empty and strip raw FP32 vectors from
     /// all sealed segments into compact SQ8 format.
     pub fn compact_vectors(&mut self) -> Result<CompactionStats> {
-        self.compact(CompactionScope::All, || {})
+        self.compact_vectors_with(CompactionOptions::ALL)
+    }
+
+    pub fn compact_vectors_with(&mut self, options: CompactionOptions) -> Result<CompactionStats> {
+        self.compact(options, || {})
     }
 
     fn compact(
         &mut self,
-        scope: CompactionScope,
+        options: CompactionOptions,
         before_first_replace: impl FnOnce(),
     ) -> Result<CompactionStats> {
         self.ensure_available()?;
-        let keep_recent_fp32 = match scope {
-            CompactionScope::Sealed { keep_recent_fp32 } => keep_recent_fp32,
-            CompactionScope::All => {
-                if let Err(error) = self.log.rotate_for_compaction(&mut self.index) {
-                    self.recovery_required = true;
-                    return Err(error);
-                }
-                0
-            }
-        };
+        if options.rotate_active
+            && let Err(error) = self.log.rotate_for_compaction(&mut self.index)
+        {
+            self.recovery_required = true;
+            return Err(error);
+        }
         let stats = self.log.compact_sealed_segments(
-            keep_recent_fp32,
+            options.keep_recent_fp32,
             &mut self.index,
             &mut self.recovery_required,
             before_first_replace,
@@ -200,7 +232,7 @@ impl Store {
     // A group holds the store lock until its final sync. Its private index changes
     // let later requests validate against the latest accepted head in queue order.
     pub(super) fn append_batch(&mut self, payload: &mut [u8], sync_now: bool) -> Result<u64> {
-        self.append_prepared(payload, sync_now, &mut [].iter_mut())
+        self.append_prepared(payload, sync_now, &mut [].iter_mut(), None)
     }
 
     pub(super) fn append_prepared(
@@ -208,11 +240,31 @@ impl Store {
         payload: &mut [u8],
         sync_now: bool,
         prepared: &mut std::slice::IterMut<'_, Option<retrieval::PreparedText>>,
+        unchanged_since: Option<u64>,
     ) -> Result<u64> {
         self.ensure_available()?;
         let revision = self.index.next_revision()?;
         payload[..8].copy_from_slice(&revision.to_le_bytes());
         let (_, entries) = decode_batch(payload)?;
+        // Check the private head of this group, including earlier requests
+        // in the same sync, immediately before normal mutation validation.
+        if let Some(since) = unchanged_since {
+            self.index.check_unchanged(&entries, since)?;
+        }
+        // Enforce the binding for Store, SharedStore and foreign language
+        // writers before appending any part of a mixed batch. Replaying a
+        // legacy frame must still work so that the store can be reindexed.
+        if self.log.model_bound
+            && entries.iter().any(|e| {
+                e.indexed
+                    && e.embedding.is_empty()
+                    && matches!(e.operation, Operation::Write { .. })
+            })
+        {
+            return Err(Error::Conflict(
+                "this directory is bound to an embedding model. Use MemoryEngine or supply an embedding for each write".into()
+            ));
+        }
         self.index.validate(&entries, true)?;
 
         let appended = self
@@ -246,7 +298,7 @@ impl Store {
         if ops.is_empty() {
             return self.apply(ops);
         }
-        let mut bytes = encode_batch_with_storage(ops, embeddings, self.vector_storage)?;
+        let mut bytes = format::encode_entries(ops, embeddings, self.vector_storage)?;
         let (_, entries) = decode_batch(&bytes)?;
         let offsets: Vec<_> = entries.into_iter().map(|e| e.span.start).collect();
         for offset in offsets {
@@ -364,7 +416,7 @@ impl Store {
         if let Some(active) = self.index.versions.get(key) {
             rows.extend_from_slice(active);
         }
-        Ok(self.index.audits.insert(key.to_owned(), Box::new(rows)))
+        Ok(self.index.audits.insert(key.to_owned(), rows))
     }
 
     /// Visit each committed batch in journal order, including corrections and retractions.
@@ -391,17 +443,23 @@ impl Store {
         cursor.visit(self.log.directory(), &self.journal(), visit)
     }
 
+    /// Distinct logical keys ever written under a prefix, including retracted
+    /// keys. This uses the history indexes without decoding the WAL payloads.
+    pub fn historical_keys(&self, prefix: &str) -> Result<std::collections::BTreeSet<&str>> {
+        self.ensure_available()?;
+        Ok(self
+            .index
+            .by_id
+            .keys()
+            .chain(self.index.versions.keys().map(String::as_str))
+            .filter(|key| key.starts_with(prefix))
+            .collect())
+    }
+
     /// Enumerate visible keys and their record IDs for a retrieval index.
     pub fn visible_keys(&self, revision: u64) -> Result<impl Iterator<Item = (&str, &str)>> {
-        self.ensure_available()?;
-        let keys: std::collections::BTreeSet<_> = {
-            self.index
-                .by_id
-                .keys()
-                .chain(self.index.versions.keys().map(String::as_str))
-                .collect()
-        };
-        Ok(keys
+        Ok(self
+            .historical_keys("")?
             .into_iter()
             .filter_map(move |key| self.index.head_at(key, revision).map(|id| (key, id))))
     }

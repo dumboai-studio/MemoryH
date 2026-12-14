@@ -422,12 +422,9 @@ mod tests {
         let before = std::fs::read(&first)?;
         std::fs::rename(&second, second.with_extension("held"))?;
         let mut publishing = false;
-        let result = store.compact(
-            super::super::CompactionScope::Sealed {
-                keep_recent_fp32: 0,
-            },
-            || publishing = true,
-        );
+        let result = store.compact(super::super::CompactionOptions::default(), || {
+            publishing = true
+        });
         std::fs::rename(second.with_extension("held"), second)?;
         assert!(result.is_err());
         assert!(

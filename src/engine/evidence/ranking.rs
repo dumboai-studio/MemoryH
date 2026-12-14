@@ -421,10 +421,10 @@ pub(in crate::engine) fn retain_channel_winners(
 
 /// Restore the dialogue around the leading positive lookup hit. Returned IDs
 /// are live originals outside the scored pool, in the order to append to it.
-pub(in crate::engine) fn lookup_bridges(
+pub(in crate::engine) fn lookup_bridges<'a>(
     order: &mut Vec<usize>,
     records: &[Record],
-    heads: &crate::storage::Heads,
+    head: impl Fn(&str) -> Option<&'a str>,
     direct: &[f32],
     aspects: &[Vec<f32>],
     k: usize,
@@ -435,7 +435,7 @@ pub(in crate::engine) fn lookup_bridges(
         return Vec::new();
     };
     let neighbors: Vec<_> = offset_keys(&records[anchor].memory.index_key(), &[-2, -1, 1])
-        .filter_map(|key| heads.get(&key))
+        .filter_map(|key| head(&key))
         .collect();
     let missing: Vec<_> = neighbors
         .iter()

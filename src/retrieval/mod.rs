@@ -1,9 +1,13 @@
 mod block_max;
+#[cfg(test)]
+mod consistency;
 pub(crate) mod context;
 mod filter;
 pub(crate) mod forward;
 mod fusion;
 pub use filter::MemoryFilter;
+#[cfg(feature = "engine")]
+pub(crate) use filter::SourceExclusions;
 mod numbers;
 #[cfg(feature = "engine")]
 mod refine;
@@ -22,7 +26,7 @@ pub use rows::RecomputeOptions;
 pub(crate) use rows::WalVectorSource;
 #[cfg(feature = "engine")]
 use scann::{ScannBase, ScannLibrary};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 pub use text::query_variants;
 pub(crate) use text::{PreparedText, SEGMENTER, dot, normalize, normalized_text, tokenize};
 use tree::Tree;
@@ -124,8 +128,18 @@ pub(crate) struct RetrievalIndex {
     vector_ids: numbers::VectorIds,
     #[cfg(feature = "engine")]
     user_turns: filter::Bitmap,
+    // Sparse differences between the live session and the input in the
+    // immutable WAL. The page mask supports narrow tag and time selections.
     #[cfg(feature = "engine")]
-    changed_context: im::HashSet<Arc<str>>,
+    pub(crate) changes: im::OrdMap<u64, Arc<ChangedInput>>,
+    #[cfg(feature = "engine")]
+    changed_docs: filter::Bitmap,
+    #[cfg(feature = "engine")]
+    pub(crate) has_legacy_context: bool,
+    // Only on a private query view. Document number and WAL vector row in
+    // document order. These originals remain visible, their old vectors do not.
+    #[cfg(feature = "engine")]
+    scoped_rows: Vec<(u64, u64)>,
     lexicon: im::HashMap<Arc<str>, u64>,
     postings: im::HashMap<u64, PostingList>,
     names: numbers::DocNames,
@@ -134,7 +148,39 @@ pub(crate) struct RetrievalIndex {
     next_term: u64,
     total_terms: usize,
     pub(crate) dimension: Option<usize>,
-    tree: Arc<std::sync::RwLock<Option<(TreeLayout, MemoryFilter, Arc<Tree>)>>>,
+    tree: Arc<std::sync::RwLock<Option<Arc<Tree>>>>,
+}
+
+enum ContextView {
+    Stored,
+    Filtered,
+}
+
+pub(crate) struct PreparedVector {
+    pub(crate) embedding: Option<Vec<f32>>,
+    pub(crate) compact_dim: Option<usize>,
+    pub(crate) original: Option<WalVectorSource>,
+    pub(crate) legacy_context: bool,
+}
+
+// A pre-upgrade independent record whose encoded header is unknown.
+const UNKNOWN_CONTEXT: context::Signature = [0xff; 32];
+
+/// An immutable input owns its own exact embedding. Cloned snapshots may
+/// share the result, even if a concurrent edit has published a different
+/// input for this same record. Query-only variations never fill this cell.
+#[cfg(feature = "engine")]
+pub(crate) struct ChangedInput {
+    pub row: u64,
+    pub signature: context::Signature,
+    pub vector: std::sync::OnceLock<Arc<Vec<f32>>>,
+}
+
+#[cfg(feature = "engine")]
+impl PartialEq for ChangedInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.row == other.row && self.signature == other.signature
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -158,7 +204,26 @@ pub(crate) struct RecallPool {
     pub lanes: Vec<VariantRecall>,
     pub vector_time: std::time::Duration,
     pub recomputed_vectors: usize,
+    pub scoped_vectors: usize,
     pub recompute_time: std::time::Duration,
+}
+
+#[cfg(feature = "engine")]
+fn recall_ids(lanes: &[VariantRecall]) -> Vec<String> {
+    lanes
+        .iter()
+        .flat_map(|lane| lane.vector.iter().chain(&lane.keyword))
+        .map(|hit| &hit.id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+#[cfg(feature = "engine")]
+pub(crate) enum RecomputeBatch {
+    Ranked,
+    VisibleContext { total: usize },
 }
 
 #[derive(Clone)]
@@ -179,7 +244,7 @@ struct Posting {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Document {
-    context_signature: u64,
+    context_signature: context::Signature,
     anchors: Vec<String>,
     user: bool,
     number: u64,
@@ -192,15 +257,20 @@ struct Document {
 impl RetrievalIndex {
     #[cfg(test)]
     pub(crate) fn insert(&mut self, id: &str, key: &str, body: &str, embedding: Option<Vec<f32>>) {
+        let mut affected = BTreeSet::new();
         self.insert_prepared_compact(
             id,
             key,
-            body,
-            embedding,
-            None,
-            None,
+            PreparedVector {
+                embedding,
+                compact_dim: None,
+                original: None,
+                legacy_context: false,
+            },
             PreparedText::new(key, body, None),
-        )
+            &mut affected,
+        );
+        self.finish_context(affected);
     }
 
     pub(crate) fn verify_vector_tail(&self) -> Result<()> {
@@ -211,29 +281,31 @@ impl RetrievalIndex {
         &mut self,
         id: &str,
         key: &str,
-        body: &str,
-        embedding: Option<Vec<f32>>,
-        compact_dim: Option<usize>,
-        original: Option<WalVectorSource>,
+        vector: PreparedVector,
         prepared: PreparedText,
+        affected: &mut BTreeSet<u64>,
     ) {
+        let PreparedVector {
+            embedding,
+            compact_dim,
+            original,
+            legacy_context,
+        } = vector;
         let PreparedText {
             terms,
             anchors,
             len,
+            user,
         } = prepared;
         let number = self.next_doc;
         self.next_doc += 1;
 
-        let user = body
-            .split_once(':')
-            .is_some_and(|(role, _)| role.trim().eq_ignore_ascii_case("user"));
         #[cfg(feature = "engine")]
         if user {
             self.user_turns.set(number, true);
         }
         let id: Arc<str> = id.into();
-        self.names.insert(number, id.clone());
+        self.names.insert(number, id.clone(), len);
         let mut term_ids = Vec::with_capacity(terms.len());
         for (term, frequency) in terms {
             let term_id = match self.lexicon.get(term.as_str()) {
@@ -282,12 +354,21 @@ impl RetrievalIndex {
         let context = anchors.clone();
         term_ids.sort_unstable();
         self.count += 1;
+        let context_signature = if legacy_context {
+            #[cfg(feature = "engine")]
+            if let Some(row) = vector {
+                self.mark_legacy_context(number, row);
+            }
+            UNKNOWN_CONTEXT
+        } else {
+            vector.map_or([0; 32], |_| {
+                context::signature(&self.context.sessions.context(key))
+            })
+        };
         self.documents.insert(
             id,
             Arc::new(Document {
-                context_signature: vector.map_or(0, |_| {
-                    context::signature(&self.context.sessions.context(key))
-                }),
+                context_signature,
                 anchors,
                 user,
                 number,
@@ -297,8 +378,39 @@ impl RetrievalIndex {
                 vector,
             }),
         );
-        self.set_context(key, number, Some(context));
+        self.context.set(key, number, Some(context), affected);
         self.tree = Default::default();
+    }
+
+    #[cfg(feature = "engine")]
+    fn mark_legacy_context(&mut self, number: u64, row: u64) {
+        self.set_changed_input(number, row, [0; 32]);
+        self.has_legacy_context = true;
+    }
+
+    #[cfg(feature = "engine")]
+    fn set_changed_input(&mut self, number: u64, row: u64, signature: context::Signature) {
+        if self
+            .changes
+            .get(&number)
+            .is_some_and(|c| c.signature == signature)
+        {
+            return;
+        }
+        self.changes.insert(
+            number,
+            Arc::new(ChangedInput {
+                row,
+                signature,
+                vector: Default::default(),
+            }),
+        );
+        self.changed_docs.set(number, true);
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn changed_id(&self, n: u64) -> &str {
+        &self.names[&n]
     }
 
     pub(crate) fn document_key(&self, id: &str) -> Option<&str> {
@@ -314,7 +426,7 @@ impl RetrievalIndex {
         meta: Option<&crate::MemoryMeta>,
     ) {
         let doc = self.document(id).expect("inserted document");
-        let (number, row) = (doc.number, doc.vector);
+        let (number, row, len) = (doc.number, doc.vector, doc.len);
         if let Some(time) = crate::metadata::RecordTime::new(source, meta) {
             self.times.insert(number, row, time);
         }
@@ -338,6 +450,7 @@ impl RetrievalIndex {
         self.facets.insert(
             number,
             row,
+            len,
             MemoryFilter {
                 namespace: meta.namespace.clone(),
                 tags: meta.tags.clone(),
@@ -394,13 +507,13 @@ impl RetrievalIndex {
             .map(|(n, doc)| (n, self.names.get(doc).expect("live session document")))
     }
 
-    fn set_context(&mut self, key: &str, doc: u64, entry: Option<Vec<String>>) {
-        for (n, names) in self.context.set(key, doc, entry) {
-            self.refresh_context(n, &names);
+    pub(crate) fn finish_context(&mut self, affected: BTreeSet<u64>) {
+        for n in affected {
+            self.refresh_context(n, ContextView::Stored);
         }
     }
 
-    fn refresh_context(&mut self, n: u64, names: &[String]) {
+    fn refresh_context(&mut self, n: u64, _view: ContextView) {
         let doc = Self::find_document(
             &self.documents,
             &self.frozen_docs,
@@ -409,24 +522,39 @@ impl RetrievalIndex {
         )
         .expect("live context document");
         #[cfg(feature = "engine")]
-        if let Some(row) = doc.vector
-            && self.vectors.is_compact(row)
-        {
-            if doc.context_signature != context::signature(names) {
-                self.changed_context
-                    .insert(self.names.shared(n).unwrap().clone());
-            } else {
-                self.changed_context.remove(&self.names[&n]);
-            }
-        }
-        self.context.refresh(n, names, doc.len, |term| {
+        let vector = doc.vector.map(|row| (row, doc.context_signature));
+        let names = self.context.sessions.context(doc.key);
+        self.context.refresh(n, &names, doc.len, |term| {
             self.lexicon
                 .get(term)
                 .is_none_or(|id| doc.terms.binary_search(id).is_err())
         });
+        #[cfg(feature = "engine")]
+        if let Some((row, original)) = vector {
+            let actual = context::signature(&names);
+            if actual == original {
+                self.changes.remove(&n);
+                self.changed_docs.set(n, false);
+            } else if matches!(_view, ContextView::Stored) {
+                self.set_changed_input(n, row, actual);
+            } else if self.changes.get(&n).is_none_or(|c| c.signature != actual) {
+                // Use only the query-local LRU for a different visible input.
+                // Never publish the result into the live session's cell.
+                self.changes.remove(&n);
+                self.changed_docs.set(n, false);
+                self.scoped_rows.push((n, row));
+            }
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, id: &str) {
+        let mut affected = BTreeSet::new();
+        self.remove_in(id, &mut affected);
+        self.finish_context(affected);
+    }
+
+    pub(crate) fn remove_in(&mut self, id: &str, affected: &mut BTreeSet<u64>) {
         if let Some(document) = self.document(id) {
             let (key, number, vector, len, terms) = (
                 document.key.to_owned(),
@@ -437,15 +565,18 @@ impl RetrievalIndex {
             );
             self.documents.remove(id);
             self.count -= 1;
-            self.facets.remove(number, vector);
+            self.facets.remove(number, vector, len);
             self.times.remove(number);
-            self.set_context(&key, number, None);
+            self.context.set(&key, number, None, affected);
             #[cfg(feature = "engine")]
             self.user_turns.set(number, false);
             if let Some(row) = vector {
                 self.vector_ids.remove(&row);
                 #[cfg(feature = "engine")]
-                self.changed_context.remove(id);
+                {
+                    self.changes.remove(&number);
+                    self.changed_docs.set(number, false);
+                }
                 self.vectors.remove(row);
                 self.vector_generation += 1;
             }
@@ -500,12 +631,16 @@ impl RetrievalIndex {
         limit: usize,
         filter: &MemoryFilter,
     ) -> Result<Vec<String>> {
-        let restricted = self.facets.restricts(filter);
-        let selected = self.facets.sparse_docs(filter, self.count);
+        self.lexical_in(text, limit, &self.lexical_scope(filter))
+    }
+    fn lexical_in(
+        &self,
+        text: &str,
+        limit: usize,
+        scope: &filter::LexicalScope,
+    ) -> Result<Vec<String>> {
         Ok(self
-            .lexical_scores_matching(text, limit, selected.as_deref(), |n| {
-                !restricted || self.facets.contains(n, filter)
-            })?
+            .lexical_scores_matching(text, limit, scope)?
             .into_iter()
             .map(|(id, _)| id.to_owned())
             .collect())
@@ -513,21 +648,27 @@ impl RetrievalIndex {
 
     #[cfg(test)]
     fn lexical_scores(&self, text: &str, limit: usize) -> Result<Vec<(&str, f64)>> {
-        self.lexical_scores_matching(text, limit, None, |_| true)
+        self.lexical_scores_matching(
+            text,
+            limit,
+            &filter::LexicalScope::all(self.count, self.total_terms),
+        )
     }
 
     fn lexical_scores_matching(
         &self,
         text: &str,
         limit: usize,
-        selected: Option<&[u64]>,
-        include: impl Fn(u64) -> bool,
+        scope: &filter::LexicalScope,
     ) -> Result<Vec<(&str, f64)>> {
-        if self.total_terms == 0 || limit == 0 || selected.is_some_and(<[u64]>::is_empty) {
+        if scope.count == 0 || limit == 0 {
             return Ok(Vec::new());
         }
-        let count = self.count as f64;
-        let average_len = self.total_terms as f64 / count;
+        let count = scope.count as f64;
+        // Entity postings may be the only searchable terms (e.g. emoji
+        // turns). All body lengths are then zero, so any positive average
+        // gives the same normalization and avoids a 0 / 0 score.
+        let average_len = scope.terms.max(1) as f64 / count;
         let mut terms = HashSet::new();
         let mut query_terms = Vec::new();
         let normalized = normalized_text(text);
@@ -544,30 +685,31 @@ impl RetrievalIndex {
                 }
             }
             let inherited = self.context.postings.get(term);
-            let matched =
-                (postings.map_or(0, |p| p.live) + inherited.map_or(0, |p| p.len())) as f64;
-            let idf = ((count - matched + 0.5) / (matched + 0.5)).ln();
-            let idf = if idf > 0.0 { idf } else { 1e-6 };
-            query_terms.push(block_max::Term {
+            let mut item = block_max::Term {
                 body: postings,
                 inherited,
-                idf,
-            });
+                idf: 0.,
+            };
+            let matched = item.document_frequency(self, scope);
+            if matched == 0 {
+                continue;
+            }
+            let matched = matched as f64;
+            let idf = ((count - matched + 0.5) / (matched + 0.5)).ln();
+            item.idf = if idf > 0.0 { idf } else { 1e-6 };
+            query_terms.push(item);
         }
-        let scores = if let Some(docs) = selected.filter(|docs| {
+        let scores = if let Some(docs) = scope.selected.as_deref().filter(|docs| {
             // A handful of binary searches beats scanning a large posting.
-            // For short terms keep the ordinary sequential path.
-            query_terms.iter().any(|t| {
-                t.body.map_or(0, |p| p.live) + t.inherited.map_or(0, |p| p.len()) > docs.len() * 32
-            })
+            query_terms.iter().any(|t| t.live() > docs.len() * 32)
         }) {
-            block_max::score_selected(&query_terms, docs, average_len, include)
+            block_max::score_selected(&query_terms, docs, average_len)
         } else if query_terms.iter().any(|t| {
             t.body
                 .and_then(|p| p.frozen.as_ref())
                 .is_some_and(|r| r.total >= 2048)
         }) {
-            block_max::search(self, &query_terms, limit, average_len, include)
+            block_max::search(self, &query_terms, limit, average_len, scope)
         } else {
             let mut scores = HashMap::new();
             for block_max::Term {
@@ -577,7 +719,7 @@ impl RetrievalIndex {
             } in query_terms
             {
                 for (&number, &len) in inherited.into_iter().flatten() {
-                    if include(number) {
+                    if scope.contains(number) {
                         *scores.entry(number).or_insert(0.0) +=
                             block_max::inherited_score(idf, len, average_len);
                     }
@@ -591,7 +733,7 @@ impl RetrievalIndex {
                 .flat_map(|run| run.hits.as_slice())
                 .filter(|hit| !retired || self.names.contains_key(&hit.doc));
                 for posting in postings.hits.iter().chain(frozen) {
-                    if !include(posting.doc) {
+                    if !scope.contains(posting.doc) {
                         continue;
                     }
                     let score =
@@ -665,17 +807,176 @@ impl RetrievalIndex {
         base: &ScannBase,
         filter: &MemoryFilter,
     ) -> Result<RecallPool> {
+        self.candidates_at_limits(queries, lib.options, base, filter)
+    }
+
+    #[cfg(feature = "engine")]
+    fn candidates_at_limits(
+        &self,
+        queries: &[Query<'_>],
+        options: scann::RecallOptions,
+        base: &ScannBase,
+        filter: &MemoryFilter,
+    ) -> Result<RecallPool> {
         self.candidates_with_recompute(
             queries,
-            lib,
+            options,
             base,
             filter,
             RecomputeOptions {
                 max_recompute: 0,
                 ..Default::default()
             },
-            |_| Ok(HashMap::new()),
+            |_, _| Ok(HashMap::new()),
         )
+    }
+
+    /// Refill each affected channel to its own limit before fusion. A card
+    /// below the final stage quota in two channels can still win on both ranks.
+    #[cfg(feature = "engine")]
+    pub(crate) fn candidates_matching(
+        &self,
+        queries: &[Query<'_>],
+        lib: &ScannLibrary,
+        base: &ScannBase,
+        filter: &MemoryFilter,
+        mut eligible: impl FnMut(&str) -> bool,
+    ) -> Result<RecallPool> {
+        let limits = lib.options;
+        let mut pool = self.candidates_at_limits(queries, limits, base, filter)?;
+        let cap = self.count.min(i32::MAX as usize);
+        let mut removed = false;
+        let mut refill = |hits: &mut Vec<RecallHit>, scanned: usize, limit: usize| {
+            let before = hits.len();
+            let mut kept = 0;
+            hits.retain(|hit| {
+                let keep = kept < limit && eligible(&hit.id);
+                kept += usize::from(keep);
+                keep
+            });
+            removed |= before != kept;
+            before == scanned && kept < limit && scanned < cap
+        };
+        let mut pending = Vec::new();
+        for (i, lane) in pool.lanes.iter_mut().enumerate() {
+            let vector = refill(&mut lane.vector, limits.vector_limit, limits.vector_limit);
+            let keyword = refill(
+                &mut lane.keyword,
+                limits.keyword_limit,
+                limits.keyword_limit,
+            );
+            if vector || keyword {
+                pending.push((i, vector, keyword));
+            }
+        }
+        let mut options = limits;
+        while !pending.is_empty() {
+            // Each remaining channel was full on every preceding scan. Skip
+            // completed channels, including vector work on a keyword-only retry.
+            options.vector_limit = options.vector_limit.saturating_mul(2).min(cap);
+            options.keyword_limit = options.keyword_limit.saturating_mul(2).min(cap);
+            let retry: Vec<_> = pending
+                .iter()
+                .map(|&(i, vector, keyword)| Query {
+                    text: if keyword { queries[i].text } else { "" },
+                    embedding: if vector { queries[i].embedding } else { None },
+                })
+                .collect();
+            let more = self.candidates_at_limits(&retry, options, base, filter)?;
+            pool.vector_time += more.vector_time;
+            let mut next = Vec::new();
+            for ((i, vector, keyword), more) in pending.into_iter().zip(more.lanes) {
+                let lane = &mut pool.lanes[i];
+                let vector = vector && {
+                    lane.vector = more.vector;
+                    refill(&mut lane.vector, options.vector_limit, limits.vector_limit)
+                };
+                let keyword = keyword && {
+                    lane.keyword = more.keyword;
+                    refill(
+                        &mut lane.keyword,
+                        options.keyword_limit,
+                        limits.keyword_limit,
+                    )
+                };
+                if vector || keyword {
+                    next.push((i, vector, keyword));
+                }
+            }
+            pending = next;
+        }
+        if removed {
+            pool.ids = recall_ids(&pool.lanes);
+        }
+        Ok(pool)
+    }
+
+    /// A discarded whole-question probe must not spend any document encoder
+    /// budget. Wait for all variants when an exact scan could need refinement.
+    /// An unrestricted partitioned search cannot fall back to such a scan.
+    #[cfg(feature = "engine")]
+    pub(crate) fn can_probe(
+        &self,
+        base: &ScannBase,
+        options: scann::RecallOptions,
+        filter: &MemoryFilter,
+        max_recompute: usize,
+    ) -> bool {
+        self.scoped_rows.is_empty()
+            && (max_recompute == 0
+                || !self.vectors.has_compact()
+                || (!self.facets.restricts(filter) && base.partitioned_for(self, options)))
+    }
+
+    #[cfg(feature = "engine")]
+    fn keyword_hits(
+        &self,
+        text: &str,
+        limit: usize,
+        scope: &filter::LexicalScope,
+    ) -> Result<Vec<RecallHit>> {
+        Ok(self
+            .lexical_scores_matching(text, limit, scope)?
+            .into_iter()
+            .map(|(id, score)| RecallHit {
+                id: id.to_owned(),
+                score,
+            })
+            .collect())
+    }
+
+    /// The probe's vector lane is independent of lexical refinement. BM25
+    /// deduplicates terms, so appended keywords only matter if they add one.
+    #[cfg(feature = "engine")]
+    pub(crate) fn update_probe_keywords(
+        &self,
+        pool: &mut RecallPool,
+        question: &str,
+        planned: &str,
+        filter: &MemoryFilter,
+        limit: usize,
+    ) -> Result<()> {
+        debug_assert_eq!(pool.lanes.len(), 1);
+        debug_assert_eq!(pool.recomputed_vectors + pool.scoped_vectors, 0);
+        if planned == question {
+            return Ok(());
+        }
+        if let Some(extra) = planned
+            .strip_prefix(question)
+            .and_then(|s| s.strip_prefix(' '))
+        {
+            let original = normalized_text(question);
+            let terms: HashSet<_> = tokenize(&original).into_iter().collect();
+            if tokenize(&normalized_text(extra))
+                .iter()
+                .all(|t| terms.contains(t))
+            {
+                return Ok(());
+            }
+        }
+        pool.lanes[0].keyword = self.keyword_hits(planned, limit, &self.lexical_scope(filter))?;
+        pool.ids = recall_ids(&pool.lanes);
+        Ok(())
     }
 
     /// Dual-channel recall with optional metadata filtering and selective on-demand
@@ -684,13 +985,12 @@ impl RetrievalIndex {
     pub(crate) fn candidates_with_recompute(
         &self,
         queries: &[Query<'_>],
-        lib: &ScannLibrary,
+        options: scann::RecallOptions,
         base: &ScannBase,
         filter: &MemoryFilter,
         recompute_opts: RecomputeOptions,
-        recompute: impl FnMut(&[&str]) -> Result<HashMap<String, Arc<Vec<f32>>>>,
+        mut recompute: impl FnMut(&[&str], RecomputeBatch) -> Result<HashMap<String, Arc<Vec<f32>>>>,
     ) -> Result<RecallPool> {
-        use std::collections::BTreeSet;
         use std::time::Instant;
         let vectors: Vec<_> = queries.iter().filter_map(|q| q.embedding).collect();
         if vectors
@@ -701,44 +1001,58 @@ impl RetrievalIndex {
                 "query dimension does not match the store".into(),
             ));
         }
-        let restricted = self.facets.restricts(filter);
-        let selected = self.facets.sparse_docs(filter, self.count);
         let plan = refine::Refinement {
-            limit: lib.options.vector_limit,
+            limit: options.vector_limit,
             options: recompute_opts,
-            changed: &self.changed_context,
         };
         let (keywords, semantic) = rayon::join(
             || {
+                let scope = self.lexical_scope(filter);
                 queries
                     .par_iter()
-                    .map(|q| {
-                        Ok(self
-                            .lexical_scores_matching(
-                                q.text,
-                                lib.options.keyword_limit,
-                                selected.as_deref(),
-                                |n| !restricted || self.facets.contains(n, filter),
-                            )?
-                            .into_iter()
-                            .map(|(id, score)| RecallHit {
-                                id: id.to_owned(),
-                                score,
-                            })
-                            .collect())
-                    })
+                    .map(|q| self.keyword_hits(q.text, options.keyword_limit, &scope))
                     .collect::<Result<Vec<_>>>()
             },
             || {
                 let now = Instant::now();
-                let batch = self.vector_hits(&vectors, lib.options, base, filter, plan)?;
+                let batch = self.vector_hits(&vectors, options, base, filter, plan)?;
                 Ok::<_, Error>((batch, now.elapsed()))
             },
         );
         let keywords = keywords?;
         let (batch, scan_time) = semantic?;
         let now = Instant::now();
-        let (scored, stats) = plan.finish(batch, &vectors, &keywords, recompute)?;
+        let (scoped, scoped_vectors) = if !vectors.is_empty() && !self.scoped_rows.is_empty() {
+            plan.score_scoped(
+                &vectors,
+                &keywords,
+                self.scoped_rows.iter().map(|(doc, _)| {
+                    let ready = self
+                        .changes
+                        .get(doc)
+                        .and_then(|input| input.vector.get())
+                        .map(|v| v.as_slice());
+                    (&self.names[doc], ready)
+                }),
+                |ids| {
+                    recompute(
+                        ids,
+                        RecomputeBatch::VisibleContext {
+                            total: self.scoped_rows.len(),
+                        },
+                    )
+                },
+            )?
+        } else {
+            (Vec::new(), 0)
+        };
+        let scoped_time = now.elapsed();
+        let (scored, mut stats) = plan.finish(batch, &vectors, &scoped, |ids| {
+            recompute(ids, RecomputeBatch::Ranked)
+        })?;
+        if scoped_vectors != 0 {
+            stats.elapsed += scoped_time;
+        }
         let vector_time = scan_time + now.elapsed();
         let mut scored = scored.into_iter();
         let semantic = queries.iter().map(|q| {
@@ -746,23 +1060,16 @@ impl RetrievalIndex {
                 .map(|_| scored.next().expect("one lane per vector"))
                 .unwrap_or_default()
         });
-        let mut ids = BTreeSet::new();
-        let mut lanes = Vec::with_capacity(queries.len());
-        for (vector, keyword) in semantic.zip(keywords) {
-            let lane = VariantRecall { vector, keyword };
-            ids.extend(
-                lane.vector
-                    .iter()
-                    .chain(&lane.keyword)
-                    .map(|hit| hit.id.clone()),
-            );
-            lanes.push(lane);
-        }
+        let lanes: Vec<_> = semantic
+            .zip(keywords)
+            .map(|(vector, keyword)| VariantRecall { vector, keyword })
+            .collect();
         Ok(RecallPool {
-            ids: ids.into_iter().collect(),
+            ids: recall_ids(&lanes),
             lanes,
             vector_time,
             recomputed_vectors: stats.recomputed,
+            scoped_vectors,
             recompute_time: stats.elapsed,
         })
     }
@@ -774,15 +1081,27 @@ impl RetrievalIndex {
         opts: scann::RecallOptions,
         base: &ScannBase,
         filter: &MemoryFilter,
-        plan: refine::Refinement<'_>,
+        plan: refine::Refinement,
     ) -> Result<refine::ScoredBatch<'_>> {
         use refine::ScoredBatch;
         if queries.is_empty() {
             return Ok(ScoredBatch::default());
         }
-        let restricted = self.facets.restricts(filter);
+        let restricted = self.facets.restricts(filter) || !self.scoped_rows.is_empty();
         let scan = |queries: &[&[f32]]| -> Result<_> {
-            let pages = restricted.then(|| self.facets.vector_pages(self, filter));
+            let pages = restricted.then(|| {
+                let mut pages = self.facets.vector_pages(self, filter);
+                for &(_, row) in &self.scoped_rows {
+                    let bit = row - 1;
+                    if let Some(mask) = pages.get_mut(&(bit / 128)) {
+                        *mask &= !(1 << (bit % 128));
+                        if *mask == 0 {
+                            pages.remove(&(bit / 128));
+                        }
+                    }
+                }
+                pages
+            });
             self.vectors.verify_selected(pages.as_ref())?;
             Ok(self
                 .vectors
@@ -792,7 +1111,7 @@ impl RetrievalIndex {
             return scan(queries);
         }
         let opts = scann::RecallOptions {
-            vector_limit: plan.scan_limit(),
+            vector_limit: plan.limit,
             ..opts
         };
         if !restricted {
@@ -802,7 +1121,10 @@ impl RetrievalIndex {
             });
         }
         let live = self.vector_ids.len();
-        let matches = self.facets.matching_vectors(self, filter);
+        let matches = self
+            .facets
+            .matching_vectors(self, filter)
+            .saturating_sub(self.scoped_rows.len());
         if matches == 0 || matches < live.div_ceil(4) {
             return scan(queries);
         }
@@ -818,47 +1140,56 @@ impl RetrievalIndex {
         )?;
         let mut underfilled = Vec::new();
         for (i, lane) in hits.iter_mut().enumerate() {
-            lane.retain(|h| self.matches_filter(&h.id, filter));
+            lane.retain(|h| {
+                self.document(&h.id).is_some_and(|doc| {
+                    self.facets.contains(doc.number, filter)
+                        && self
+                            .scoped_rows
+                            .binary_search_by_key(&doc.number, |r| r.0)
+                            .is_err()
+                })
+            });
             lane.truncate(target);
             if lane.len() < target {
                 underfilled.push(i);
             }
         }
         // Only queries whose probed partitions missed the tenant need a bitmap scan.
-        let mut uncertain = Vec::new();
+        let mut pools = Vec::new();
         if !underfilled.is_empty() {
             let missing: Vec<_> = underfilled.iter().map(|&i| queries[i]).collect();
             let rescanned = scan(&missing)?;
-            uncertain = rescanned.uncertain;
+            if !rescanned.pools.is_empty() {
+                pools.resize_with(hits.len(), Vec::new);
+                for (&i, pool) in underfilled.iter().zip(rescanned.pools) {
+                    pools[i] = pool;
+                }
+            }
             for (i, full) in underfilled.into_iter().zip(rescanned.hits) {
                 hits[i] = full;
             }
         }
-        Ok(ScoredBatch { hits, uncertain })
+        Ok(ScoredBatch { hits, pools })
     }
 
     fn tree(&self, layout: &TreeLayout, filter: &MemoryFilter) -> Arc<Tree> {
-        if let Some((_, _, tree)) = self
+        if let Some(tree) = self
             .tree
             .read()
             .unwrap()
             .as_ref()
-            .filter(|(l, f, _)| l == layout && f == filter)
+            .filter(|tree| tree.matches(layout, filter))
         {
             return tree.clone();
         }
         let mut slot = self.tree.write().unwrap();
         if slot
             .as_ref()
-            .is_none_or(|(l, f, _)| l != layout || f != filter)
+            .is_none_or(|tree| !tree.matches(layout, filter))
         {
-            *slot = Some((
-                layout.clone(),
-                filter.clone(),
-                Arc::new(Tree::build(self, layout, filter)),
-            ));
+            *slot = Some(Arc::new(Tree::build(self, layout, filter)));
         }
-        slot.as_ref().unwrap().2.clone()
+        slot.as_ref().unwrap().clone()
     }
 
     fn query_vectors(&self, queries: &[Query<'_>]) -> Result<Vec<Option<Vec<f32>>>> {
@@ -893,7 +1224,9 @@ impl RetrievalIndex {
             .first()
             .ok_or_else(|| Error::InvalidQuery("missing question".into()))?;
         let mut lexical = std::borrow::Cow::Borrowed(self);
-        if !filter.tags.is_empty() && queries.iter().any(|q| !q.text.is_empty()) {
+        if (!filter.tags.is_empty() || self.facets.has_hidden())
+            && queries.iter().any(|q| !q.text.is_empty())
+        {
             lexical = Self::visible_context(lexical, filter);
         }
         if method == SearchMethod::Keywords {
@@ -930,6 +1263,7 @@ impl RetrievalIndex {
         .into_iter();
         let tree = (method == SearchMethod::Tree && !embeddings.is_empty())
             .then(|| self.tree(&options.tree, filter));
+        let scope = lexical.lexical_scope(filter);
         let mut parts = Vec::new();
         for (query, vector) in queries[start..].iter().zip(&vectors[start..]) {
             let hits = match (vector, tree.as_deref()) {
@@ -945,7 +1279,7 @@ impl RetrievalIndex {
             };
             parts.push((
                 fuse(
-                    &lexical.lexical_filtered(query.text, limit, filter)?,
+                    &lexical.lexical_in(query.text, limit, &scope)?,
                     &hits,
                     limit,
                 ),

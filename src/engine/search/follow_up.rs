@@ -23,8 +23,7 @@ impl Search<'_> {
             ..
         } = ranking;
         let plan = &self.plan;
-        if !self.profile.probe_accepted
-            && self.engine.models.max_hops > 1
+        if self.engine.models.max_hops > 1
             && self.engine.models.yuanbao
             && let Some(&anchor) = order.first()
             && hop::needed(
@@ -102,7 +101,9 @@ impl Search<'_> {
             };
             let result = hop::HopSearch {
                 store: self.engine,
-                read: self.read,
+                read: &self
+                    .read
+                    .after_refinements(candidates.pool.recomputed_vectors),
                 intent: self.plan.intent,
             }
             .run(&self.asked, follow, &candidates.records, &mut self.memo);
@@ -173,6 +174,7 @@ impl Search<'_> {
         expansion.groups.extend(next.groups);
         pool.vector_time += next.vector;
         pool.recomputed_vectors += next.recomputed_vectors;
+        pool.scoped_vectors += next.scoped_vectors;
         pool.recompute_time += next.recompute_time;
         pool.lanes.extend(next.lanes);
         pool.ids

@@ -18,11 +18,13 @@ use std::{
 };
 use ureq::http::HeaderValue;
 
-pub const FP16_MARKER: &str = "QWEN3_EMBEDDING_06B_FP16_V2";
+pub use crate::storage::binding::FP16_MARKER;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(60);
 const BATCH: usize = 128;
 
 pub trait EmbeddingAdapter: Send + Sync {
+    /// Persistent identity of the model, weights, precision and input convention.
+    /// Adapters sharing a marker must produce mutually compatible vectors.
     fn marker(&self) -> &str;
     fn dimension(&self) -> usize {
         DIMENSION
@@ -228,21 +230,51 @@ fn ordered<T>(rows: impl IntoIterator<Item = (usize, T)>, count: usize) -> Resul
         .collect()
 }
 
+pub(super) fn validate_space(marker: &str, dimension: usize) -> Result<()> {
+    if marker.is_empty() {
+        return Err(inference_error(
+            "an explicit embedding space is required for a custom encoder. Use with_space, embedding_space or MEMORYH_EMBED_SPACE",
+        ));
+    }
+    if dimension == 0 {
+        return Err(inference_error("embedding dimension must be positive"));
+    }
+    if marker.len() > 160
+        || !marker
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(inference_error("invalid embedding space marker"));
+    }
+    if crate::storage::binding::BUILTIN.contains(&marker) && dimension != DIMENSION {
+        return Err(inference_error(format!(
+            "built-in embedding spaces require dimension {DIMENSION}"
+        )));
+    }
+    Ok(())
+}
+
 pub struct HttpEmbeddingAdapter(Endpoint, String, usize);
 impl HttpEmbeddingAdapter {
+    /// The standard Qwen3-Embedding-0.6B names retain the original FP16
+    /// binding. Other endpoints can be called directly, but require an
+    /// explicit `with_space` before their vectors can be stored in an Engine.
     pub fn new(base: &str, model: &str, api_key: Option<&str>) -> Result<Self> {
+        let marker = match model {
+            "Qwen/Qwen3-Embedding-0.6B" | "Qwen3-Embedding-0.6B" => FP16_MARKER,
+            _ => "",
+        };
         Ok(Self(
             Endpoint::new(base, model, api_key, "embeddings")?,
-            FP16_MARKER.to_owned(),
+            marker.to_owned(),
             DIMENSION,
         ))
     }
     /// Bind an immutable model/precision identity and its output dimension to the store.
     pub fn with_space(mut self, marker: impl Into<String>, dimension: usize) -> Result<Self> {
-        if dimension == 0 {
-            return Err(inference_error("embedding dimension must be positive"));
-        }
-        self.1 = marker.into();
+        let marker = marker.into();
+        validate_space(&marker, dimension)?;
+        self.1 = marker;
         self.2 = dimension;
         Ok(self)
     }
@@ -542,25 +574,49 @@ fn settings(role: &str) -> Result<Option<Settings>> {
         ))),
     }
 }
-pub(super) fn embedding_from_env() -> Result<Option<Arc<dyn EmbeddingAdapter>>> {
-    settings("EMBED")?
+/// Resolve the identity once, on the HTTP adapter actually selected for
+/// inference. Conflicting declarations must fail before binding a directory.
+pub(crate) fn embedding_from_env(
+    space: Option<&str>,
+    dimension: Option<usize>,
+) -> Result<Option<Arc<dyn EmbeddingAdapter>>> {
+    let env_space = std::env::var_os("MEMORYH_EMBED_SPACE")
         .map(|s| {
-            let mut adapter = HttpEmbeddingAdapter::new(&s.base, &s.model, s.key.as_deref())?;
-            if let Some(marker) = std::env::var_os("MEMORYH_EMBED_SPACE") {
-                adapter = adapter.with_space(
-                    marker
-                        .into_string()
-                        .map_err(|_| inference_error("invalid embedding space"))?,
-                    super::positive_setting("MEMORYH_EMBED_DIMENSION", DIMENSION)?,
-                )?;
-            } else if std::env::var_os("MEMORYH_EMBED_DIMENSION").is_some() {
-                return Err(inference_error(
-                    "set MEMORYH_EMBED_SPACE with MEMORYH_EMBED_DIMENSION",
-                ));
-            }
-            Ok(Arc::new(adapter) as _)
+            s.into_string()
+                .map_err(|_| inference_error("invalid MEMORYH_EMBED_SPACE"))
         })
-        .transpose()
+        .transpose()?;
+    let env_dimension = super::models::optional_positive_setting("MEMORYH_EMBED_DIMENSION")?;
+    if space.zip(env_space.as_deref()).is_some_and(|(a, b)| a != b) {
+        return Err(inference_error(
+            "embedding_space conflicts with MEMORYH_EMBED_SPACE",
+        ));
+    }
+    if dimension.zip(env_dimension).is_some_and(|(a, b)| a != b) {
+        return Err(inference_error(
+            "embedding_dimension conflicts with MEMORYH_EMBED_DIMENSION",
+        ));
+    }
+    let space = space.or(env_space.as_deref());
+    let dimension = dimension.or(env_dimension);
+    let Some(s) = settings("EMBED")? else {
+        if space.is_some() || dimension.is_some() {
+            return Err(inference_error(
+                "embedding_space and embedding_dimension require an embedding callback or HTTP encoder",
+            ));
+        }
+        return Ok(None);
+    };
+    let mut adapter = HttpEmbeddingAdapter::new(&s.base, &s.model, s.key.as_deref())?;
+    if let Some(marker) = space {
+        adapter = adapter.with_space(marker, dimension.unwrap_or(DIMENSION))?;
+    } else if dimension.is_some() {
+        return Err(inference_error(
+            "set embedding_space or MEMORYH_EMBED_SPACE when specifying the embedding dimension",
+        ));
+    }
+    validate_space(adapter.marker(), adapter.dimension())?;
+    Ok(Some(Arc::new(adapter)))
 }
 pub(super) fn rerank_from_env(dir: &Path) -> Result<Option<Arc<dyn RerankAdapter>>> {
     settings("RERANK")?

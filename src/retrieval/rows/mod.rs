@@ -1,11 +1,13 @@
 //! Immutable snapshots share dense row blocks. A write copies at most one touched
 //! block of floats. Retired slots are ignored, and empty blocks are released.
 use crate::storage::{Locations, checkpoint, format};
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::BinaryHeap, sync::Arc};
 mod sq8;
+#[cfg(feature = "engine")]
+pub(super) use sq8::{Candidate, select_uncertain_ids};
 
 const ROWS: usize = 128;
-/// High bit on segment numbers in MHIDX007 offset tables marks a compact SQ8 WAL vector.
+/// High bit on segment numbers in MHIDX014 offset tables marks a compact SQ8 WAL vector.
 const COMPACT_SQ8_BIT: u64 = 1u64 << 63;
 
 #[derive(Clone)]
@@ -18,11 +20,9 @@ pub(crate) enum WalVectorSource {
 #[cfg(feature = "engine")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecomputeOptions {
-    /// Maximum unique compact-SQ8 documents recomputed per retrieval call.
-    /// Up to a quarter (rounded up, capped at four) can be prioritized for
-    /// changed context among keyword hits and leading vector candidates.
-    /// Unused slots remain available to ordinary SQ8 near-ties.
-    /// Zero disables neural recomputation (pure asymmetric SQ8).
+    /// Maximum optional SQ8 refinements per retrieval call. Correcting a
+    /// changed input is mandatory in both formats, independent of this budget.
+    /// Zero disables optional refinement.
     pub max_recompute: usize,
     /// Statistical uncertainty multiplier in units of `residual / sqrt(dim)`,
     /// capped at the worst-case Cauchy-Schwarz residual bound.
@@ -56,6 +56,8 @@ pub(crate) struct RecomputeStats {
 #[derive(Clone, Default)]
 pub(super) struct VectorRows {
     blocks: im::OrdMap<u64, Arc<Block>>,
+    // Keep speculative lookup eligibility O(1), including mixed WAL blocks.
+    compact_blocks: usize,
     verified: Arc<std::sync::OnceLock<bool>>,
 }
 
@@ -121,9 +123,7 @@ impl WalBlock {
                         hash.update(&map[*offset..*offset + self.dim * 4]);
                     }
                     WalRow::Sq8 { map, offset } => {
-                        hash.update(
-                            &map[*offset..*offset + format::SQ8_HEADER_BYTES + self.dim],
-                        );
+                        hash.update(&map[*offset..*offset + format::SQ8_HEADER_BYTES + self.dim]);
                     }
                     WalRow::InlineSq8(bytes) => {
                         hash.update(bytes);
@@ -143,9 +143,9 @@ impl WalBlock {
                 crate::embedding_values(&map[*offset..*offset + self.dim * 4]),
             )
             .expect("validated nonzero WAL vector"),
-            Some(WalRow::Sq8 { map, offset }) => format::dequantize_sq8(
-                &map[*offset..*offset + format::SQ8_HEADER_BYTES + self.dim],
-            ),
+            Some(WalRow::Sq8 { map, offset }) => {
+                format::dequantize_sq8(&map[*offset..*offset + format::SQ8_HEADER_BYTES + self.dim])
+            }
             Some(WalRow::InlineSq8(bytes)) => format::dequantize_sq8(bytes),
             Some(WalRow::InlineFp32(values)) => values.to_vec(),
             None => vec![0.; self.dim],
@@ -212,6 +212,18 @@ pub(super) struct DiskBlock {
 }
 
 impl VectorRows {
+    #[cfg(feature = "engine")]
+    pub(super) fn has_compact(&self) -> bool {
+        self.compact_blocks != 0
+    }
+
+    fn install_block(&mut self, key: u64, block: Arc<Block>) {
+        self.compact_blocks += usize::from(block.values.has_compact());
+        if let Some(old) = self.blocks.insert(key, block) {
+            self.compact_blocks -= usize::from(old.values.has_compact());
+        }
+    }
+
     pub(super) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
         self.blocks.keys().copied()
     }
@@ -298,7 +310,9 @@ impl VectorRows {
                     };
                     let offset = at.location.offset + at.len as u64 + 4;
                     let (map, start) =
-                        writer.wal.vector_bytes(at.location.segment, offset, byte_len)?;
+                        writer
+                            .wal
+                            .vector_bytes(at.location.segment, offset, byte_len)?;
                     hash.update(&map[start..start + byte_len]);
                     let segment_word = if is_compact {
                         at.location.segment | COMPACT_SQ8_BIT
@@ -336,55 +350,54 @@ impl VectorRows {
                     "invalid checkpoint vector shape".into(),
                 ));
             }
-            let values =
+            let values = {
+                let offsets = file.array::<[u64; 2]>(block.values)?;
+                offsets.verify()?;
+                if offsets.as_slice().len() != length + 1 {
+                    return Err(crate::Error::Corrupt(
+                        "invalid checkpoint vector offsets".into(),
+                    ));
+                }
+                let mut wal_rows = Vec::with_capacity(length);
+                let mut has_compact = false;
+                for (i, &[segment_word, offset]) in offsets.as_slice()[..length].iter().enumerate()
                 {
-                    let offsets = file.array::<[u64; 2]>(block.values)?;
-                    offsets.verify()?;
-                    if offsets.as_slice().len() != length + 1 {
-                        return Err(crate::Error::Corrupt(
-                            "invalid checkpoint vector offsets".into(),
-                        ));
-                    }
-                    let mut wal_rows = Vec::with_capacity(length);
-                    let mut has_compact = false;
-                    for (i, &[segment_word, offset]) in
-                        offsets.as_slice()[..length].iter().enumerate()
-                    {
-                        wal_rows.push(if block.mask & (1 << i) != 0 {
-                            let is_compact = (segment_word & COMPACT_SQ8_BIT) != 0;
-                            let segment = segment_word & !COMPACT_SQ8_BIT;
-                            if is_compact {
-                                has_compact = true;
-                                let (map, start) = file.wal.vector_bytes(
-                                    segment,
-                                    offset,
-                                    format::SQ8_HEADER_BYTES + dim,
-                                )?;
-                                Some(WalRow::Sq8 { map, offset: start })
-                            } else {
-                                let (map, start) =
-                                    file.wal.vector_bytes(segment, offset, dim * 4)?;
-                                Some(WalRow::Fp32 { map, offset: start })
-                            }
+                    wal_rows.push(if block.mask & (1 << i) != 0 {
+                        let is_compact = (segment_word & COMPACT_SQ8_BIT) != 0;
+                        let segment = segment_word & !COMPACT_SQ8_BIT;
+                        if is_compact {
+                            has_compact = true;
+                            let (map, start) = file.wal.vector_bytes(
+                                segment,
+                                offset,
+                                format::SQ8_HEADER_BYTES + dim,
+                            )?;
+                            Some(WalRow::Sq8 { map, offset: start })
                         } else {
-                            None
-                        });
-                    }
-                    let &[0, crc] = offsets.as_slice().last().unwrap() else {
-                        return Err(crate::Error::Corrupt("invalid WAL block trailer".into()));
-                    };
-                    Values::Wal(Arc::new(WalBlock {
-                        checksum: Some(u32::try_from(crc).map_err(|_| {
-                            crate::Error::Corrupt("invalid WAL block checksum".into())
-                        })?),
-                        verified: Default::default(),
-                        rows: wal_rows,
-                        dim,
-                        has_compact,
-                    }))
+                            let (map, start) = file.wal.vector_bytes(segment, offset, dim * 4)?;
+                            Some(WalRow::Fp32 { map, offset: start })
+                        }
+                    } else {
+                        None
+                    });
+                }
+                let &[0, crc] = offsets.as_slice().last().unwrap() else {
+                    return Err(crate::Error::Corrupt("invalid WAL block trailer".into()));
                 };
+                Values::Wal(Arc::new(WalBlock {
+                    checksum: Some(
+                        u32::try_from(crc).map_err(|_| {
+                            crate::Error::Corrupt("invalid WAL block checksum".into())
+                        })?,
+                    ),
+                    verified: Default::default(),
+                    rows: wal_rows,
+                    dim,
+                    has_compact,
+                }))
+            };
             let live = block.mask.count_ones() as usize;
-            rows.blocks.insert(
+            rows.install_block(
                 block.key,
                 Arc::new(Block {
                     live_rows: (0..length).map(|i| block.mask & (1 << i) != 0).collect(),
@@ -400,7 +413,7 @@ impl VectorRows {
     pub(super) fn overlay(&mut self, rows: Self) {
         self.verified = Default::default();
         for (key, block) in rows.blocks {
-            self.blocks.insert(key, block);
+            self.install_block(key, block);
         }
     }
 
@@ -444,6 +457,9 @@ impl VectorRows {
                 WalVectorSource::InlineSq8(bytes) => WalRow::InlineSq8(bytes.clone()),
             };
             let is_compact = matches!(wal_row, WalRow::Sq8 { .. } | WalRow::InlineSq8(_));
+            if is_compact && !block.values.has_compact() {
+                self.compact_blocks += 1;
+            }
             if matches!(&block.values, Values::Active(v) if v.is_empty()) {
                 block.values = Values::Wal(Arc::new(WalBlock {
                     checksum: None,
@@ -558,18 +574,11 @@ impl VectorRows {
         values.extend_from_slice(vector);
     }
 
-    #[cfg(feature = "engine")]
-    pub(super) fn is_compact(&self, generation: u64) -> bool {
-        let (key, row) = slot(generation);
-        self.blocks
-            .get(&key)
-            .is_some_and(|b| b.values.is_compact_row(row))
-    }
-
     pub fn remove(&mut self, generation: u64) {
         let (key, row) = slot(generation);
         let block = self.blocks.get_mut(&key).expect("indexed vector block");
         if block.live == 1 {
+            self.compact_blocks -= usize::from(block.values.has_compact());
             self.blocks.remove(&key);
         } else {
             let block = Arc::make_mut(block);
@@ -633,7 +642,6 @@ impl VectorRows {
         name: impl Fn(u64) -> &'a str,
         pages: Option<&std::collections::BTreeMap<u64, u128>>,
     ) -> Vec<Vec<super::RecallHit>> {
-        use std::collections::BinaryHeap;
         let capacity = limit.min(self.blocks.len().saturating_mul(ROWS));
         let mut heaps: Vec<_> = (0..queries.len())
             .map(|_| BinaryHeap::with_capacity(capacity))
@@ -643,7 +651,7 @@ impl VectorRows {
             && limit != 0
         {
             let packed: Vec<_> = queries.iter().flat_map(|q| q.iter().copied()).collect();
-            let quantized_queries = std::cell::OnceCell::new();
+            let scan = std::cell::OnceCell::new();
             let count = queries.len();
             let mut products = vec![0.; ROWS * count];
             let blocks: Box<dyn Iterator<Item = (_, _, _)> + '_> = match pages {
@@ -669,19 +677,11 @@ impl VectorRows {
                     });
                     codes.search(
                         &block.values,
-                        dim,
                         |i| {
                             (block.live_rows[i] && mask & (1u128 << i) != 0)
                                 .then(|| name(key * ROWS as u64 + i as u64 + 1))
                         },
-                        quantized_queries.get_or_init(|| {
-                            queries
-                                .iter()
-                                .map(|q| sq8::Query::new(q))
-                                .collect::<Vec<_>>()
-                        }),
-                        queries,
-                        limit,
+                        scan.get_or_init(|| sq8::Scan::new(queries, limit)),
                         &mut heaps,
                     );
                     continue;
@@ -702,28 +702,12 @@ impl VectorRows {
                             continue;
                         }
                         let id = *id.get_or_insert_with(|| name(key * ROWS as u64 + i as u64 + 1));
-                        let hit = Neighbor { id, score };
-                        if heap.len() < limit {
-                            heap.push(hit);
-                        } else if hit < *heap.peek().unwrap() {
-                            *heap.peek_mut().unwrap() = hit;
-                        }
+                        Neighbor::observe(heap, limit, id, score);
                     }
                 }
             }
         }
-        heaps
-            .into_iter()
-            .map(|heap| {
-                heap.into_sorted_vec()
-                    .into_iter()
-                    .map(|n| super::RecallHit {
-                        id: n.id.to_owned(),
-                        score: f64::from(n.score),
-                    })
-                    .collect()
-            })
-            .collect()
+        heaps.into_iter().map(Neighbor::into_hits).collect()
     }
 
     #[cfg(all(feature = "engine", test))]
@@ -734,12 +718,14 @@ impl VectorRows {
         cache: bool,
         opts: RecomputeOptions,
         name: impl Fn(u64) -> &'a str,
-        recompute: impl FnMut(&[&str]) -> crate::Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
+        recompute: impl FnMut(
+            &[&str],
+        )
+            -> crate::Result<std::collections::HashMap<String, Arc<Vec<f32>>>>,
     ) -> crate::Result<(Vec<Vec<super::RecallHit>>, RecomputeStats)> {
         let plan = super::refine::Refinement {
             limit,
             options: opts,
-            changed: &Default::default(),
         };
         let batch = self.score_for_refinement(queries, cache, None, plan, name);
         plan.finish(batch, queries, &[], recompute)
@@ -751,18 +737,18 @@ impl VectorRows {
         queries: &[&[f32]],
         cache: bool,
         pages: Option<&std::collections::BTreeMap<u64, u128>>,
-        plan: super::refine::Refinement<'_>,
+        plan: super::refine::Refinement,
         name: impl Fn(u64) -> &'a str,
     ) -> super::refine::ScoredBatch<'a> {
         use super::refine::ScoredBatch;
         let opts = plan.options;
-        let limit = plan.scan_limit();
+        let limit = plan.limit;
         let any_compact = match pages {
             Some(pages) => pages
                 .keys()
                 .filter_map(|k| self.blocks.get(k))
                 .any(|b| b.values.has_compact()),
-            None => self.blocks.values().any(|b| b.values.has_compact()),
+            None => self.has_compact(),
         };
         if !any_compact || opts.max_recompute == 0 {
             return ScoredBatch {
@@ -770,7 +756,6 @@ impl VectorRows {
                 ..Default::default()
             };
         }
-        use std::collections::BinaryHeap;
         let count = queries.len();
         if count == 0 || self.blocks.is_empty() || limit == 0 {
             return ScoredBatch {
@@ -779,13 +764,10 @@ impl VectorRows {
             };
         }
         let dim = queries[0].len();
-        let approx_queries: Vec<_> = queries.iter().map(|q| sq8::Query::new(q)).collect();
+        let scan = std::cell::OnceCell::new();
         let packed: Vec<_> = queries.iter().flat_map(|q| q.iter().copied()).collect();
-        let mut floors: Vec<BinaryHeap<sq8::Floor>> = (0..count)
-            .map(|_| BinaryHeap::with_capacity(limit.min(self.blocks.len().saturating_mul(ROWS))))
-            .collect();
-        let mut candidates: Vec<Vec<sq8::Candidate<'a>>> = (0..count)
-            .map(|_| Vec::with_capacity(limit.saturating_mul(2).min(512)))
+        let mut pools: Vec<_> = (0..count)
+            .map(|_| sq8::CandidatePool::new(limit, self.blocks.len().saturating_mul(ROWS)))
             .collect();
         let mut products = vec![0.; ROWS * count];
         let blocks: Box<dyn Iterator<Item = (_, _, _)> + '_> = match pages {
@@ -809,17 +791,13 @@ impl VectorRows {
                 });
                 codes.search_compact(
                     &block.values,
-                    dim,
                     |i| {
                         (block.live_rows[i] && mask & (1u128 << i) != 0)
                             .then(|| name(key * ROWS as u64 + i as u64 + 1))
                     },
-                    &approx_queries,
-                    queries,
-                    limit,
+                    scan.get_or_init(|| sq8::Scan::new(queries, limit)),
                     opts,
-                    &mut floors,
-                    &mut candidates,
+                    &mut pools,
                 );
                 continue;
             }
@@ -835,13 +813,8 @@ impl VectorRows {
                     continue;
                 }
                 let mut id = None;
-                for ((floor, pool), &score) in floors
-                    .iter_mut()
-                    .zip(candidates.iter_mut())
-                    .zip(row)
-                {
-                    let cutoff = sq8::safe_cutoff(floor, limit);
-                    if f64::from(score) < cutoff {
+                for (pool, &score) in pools.iter_mut().zip(row) {
+                    if f64::from(score) < pool.cutoff() {
                         continue;
                     }
                     let id = *id.get_or_insert_with(|| name(key * ROWS as u64 + i as u64 + 1));
@@ -851,41 +824,45 @@ impl VectorRows {
                         band: 0.0,
                         exact: true,
                     });
-                    sq8::push_floor(floor, limit, f64::from(score));
                 }
             }
         }
-        for (pool, floor) in candidates.iter_mut().zip(&floors) {
-            let cutoff = sq8::safe_cutoff(floor, limit);
-            if floor.len() == limit {
-                pool.retain(|c| f64::from(c.score) + c.band >= cutoff);
-            }
-            pool.sort_unstable_by(sq8::Candidate::cmp_rank);
+        // The real cutoff also depends on the query-scoped exact scores.
+        // Keep the bands until the two sets of candidates meet.
+        ScoredBatch {
+            hits: vec![Vec::new(); count],
+            pools: pools.into_iter().map(sq8::CandidatePool::finish).collect(),
         }
-        let uncertain = sq8::select_uncertain_ids(&candidates, plan.limit, opts);
-        // Keep enough runners-up to refill K even if every selected vector
-        // drops. Exact scores may also promote IDs outside this short list.
-        let keep = limit.saturating_add(uncertain.len());
-        let hits = candidates
-            .into_iter()
-            .map(|mut pool| {
-                pool.truncate(keep);
-                pool.into_iter()
-                    .map(|c| super::RecallHit {
-                        id: c.id.to_owned(),
-                        score: f64::from(c.score),
-                    })
-                    .collect()
-            })
-            .collect();
-        ScoredBatch { hits, uncertain }
     }
 }
 
 #[derive(Clone, Copy)]
-struct Neighbor<'a> {
+pub(super) struct Neighbor<'a> {
     id: &'a str,
     score: f32,
+}
+
+impl<'a> Neighbor<'a> {
+    pub(super) fn observe(heap: &mut BinaryHeap<Self>, limit: usize, id: &'a str, score: f32) {
+        let hit = Self { id, score };
+        if heap.len() < limit {
+            heap.push(hit);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && hit < *worst
+        {
+            *worst = hit;
+        }
+    }
+
+    pub(super) fn into_hits(heap: BinaryHeap<Self>) -> Vec<super::RecallHit> {
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|n| super::RecallHit {
+                id: n.id.to_owned(),
+                score: f64::from(n.score),
+            })
+            .collect()
+    }
 }
 
 impl Ord for Neighbor<'_> {

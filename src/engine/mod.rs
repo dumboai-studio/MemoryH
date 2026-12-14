@@ -1,5 +1,6 @@
 //! Local Qwen semantic recall, independent keyword recall and cross-encoder reranking.
 mod adapters;
+mod context_vectors;
 mod delivery;
 mod distilled;
 mod encoder;
@@ -22,6 +23,8 @@ mod yuanbao;
 
 pub use crate::retrieval::scann::RecallOptions;
 pub use crate::retrieval::{RecallHit, RecomputeOptions, VariantRecall};
+#[cfg(feature = "python")]
+pub(crate) use adapters::embedding_from_env;
 pub use adapters::{
     EmbeddingAdapter, FP16_MARKER, HttpEmbeddingAdapter, HttpRerankAdapter, RerankAdapter,
     RerankBatch, RerankDialect, ScoreCalibration,
@@ -29,7 +32,7 @@ pub use adapters::{
 pub use delivery::DeliveryBlock;
 pub use distilled::{DistilledKind, DistilledMeta, FacetDomain};
 pub use encoder::DenseEncoder;
-pub use evidence::{Date, QueryContext, session_date};
+pub use evidence::{Date, QueryContext, parse_question_date, session_date};
 pub use models::EngineModels;
 pub use splitter::QueryIntent;
 pub use yuanbao::MEMORY_INSTRUCTION;
@@ -42,13 +45,15 @@ use inventory::{CachedInventory, select_inventory};
 #[cfg(test)]
 pub(in crate::engine) use inventory::{InventoryOptions, InventorySelection};
 use models::{MODEL_MARKER, MPS_MARKER, Q8_MARKER, bind_model, positive_setting};
+#[cfg(test)]
+use ranking::lookup_covered;
 use ranking::{
     add_aspect_pairs, aggregate_question, aspect_candidates, effective_scores,
-    enough_positive_originals, fusion_order, fusion_scores, gated_order, lookup_covered,
-    lookup_settled, prioritize_expansion, scored_inventory_hit,
+    enough_positive_originals, fusion_order, fusion_scores, gated_order, lookup_settled,
+    prioritize_expansion, scored_inventory_hit,
 };
 use scorer::ScoreStats;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -113,6 +118,7 @@ pub struct SearchProfile {
     pub inventory_fallback: Option<String>,
     pub planner_fallback: Option<String>,
     pub probe_pairs: usize,
+    /// At least one speculative score was reused for an identical model input.
     pub probe_accepted: bool,
     pub split: Duration,
     pub encode: Duration,
@@ -121,9 +127,12 @@ pub struct SearchProfile {
     pub rollup_time: Duration,
     /// Wall time for vector search across all variants, included in recall.
     pub vector: Duration,
-    /// Number of compact-SQ8 documents whose exact embeddings were resolved during search.
+    /// Number of optional exact refinements at SQ8 boundaries.
     pub recomputed_vectors: usize,
-    /// Wall time spent selectively recomputing exact embeddings during vector recall.
+    /// Additional visible-context vectors scored independently of the SQ8 budget.
+    /// Includes persisted replacements and in-memory hits, not just model calls.
+    pub scoped_vectors: usize,
+    /// Wall time spent resolving and merging both types of exact embeddings.
     pub recompute_time: Duration,
     pub rerank: Duration,
     /// Time spent scoring whole-question and subquestion/document pairs with the cross-encoder.
@@ -148,25 +157,34 @@ impl SessionWriters {
         &self,
         mutations: &[Mutation],
         index: &crate::RetrievalIndex,
-    ) -> WritingSessions<'_> {
+    ) -> Result<WritingSessions<'_>> {
         let mut prefixes = BTreeSet::new();
         let mut add = |key: &str| {
             if let Some((prefix, _, _)) = crate::retrieval::context::turn(key) {
                 prefixes.insert(prefix.to_owned());
             }
         };
-        for m in mutations {
+        // Walk backwards so earlier writes satisfy guards in this call,
+        // including across ingest chunks. Only external IDs need a lookup.
+        let mut external = HashSet::new();
+        for m in mutations.iter().rev() {
             if let Mutation::Put(m) | Mutation::Replace { memory: m, .. } = m {
+                external.remove(m.id.as_str());
                 add(&m.index_key());
             }
             if let Mutation::Replace { expected_id, .. } | Mutation::Retract { expected_id, .. } = m
-                && let Some(key) = index.document_key(expected_id)
             {
-                add(key);
+                external.insert(expected_id.as_str());
             }
-            if let Mutation::Retract { key, .. } = m {
-                add(key);
-            }
+        }
+        // An ID can retire while we wait, but it can never change coordinates
+        // or become live again. A missing ID, in contrast, could be committed
+        // by another writer before our CAS, leaving its real session unlocked.
+        for id in external {
+            let key = index.document_key(id).ok_or_else(|| {
+                crate::Error::Conflict(format!("expected version {id:?} is not active"))
+            })?;
+            add(key);
         }
         let mut active = self
             .released
@@ -175,10 +193,10 @@ impl SessionWriters {
             })
             .unwrap();
         active.extend(prefixes.iter().map(|prefix| prefix.to_string()));
-        WritingSessions {
+        Ok(WritingSessions {
             writers: self,
             prefixes,
-        }
+        })
     }
 }
 
@@ -198,6 +216,7 @@ impl Drop for WritingSessions<'_> {
 #[derive(Clone)]
 pub struct MemoryEngine {
     token_cache: Arc<yuanbao::TokenCache>,
+    context_vectors: Arc<context_vectors::ContextVectors>,
     recompute_cache: Option<Arc<distilled::RecomputeCache>>,
     store: SharedStore,
     scann: Arc<VectorIndex>,
@@ -210,13 +229,14 @@ impl MemoryEngine {
     pub fn open(path: impl AsRef<Path>, options: Options, models: EngineModels) -> Result<Self> {
         let path = path.as_ref();
         let scann = ScannLibrary::load(&models.scann_library, models.recall)?;
-        let store = Store::open(path, options)?;
+        let mut store = Store::open(path, options)?;
         bind_model(
             path,
             &store,
             models.encoder.marker(),
             models.encoder.dimension(),
         )?;
+        store.mark_model_bound();
         let store = store.into_shared();
         let scann = Arc::new(VectorIndex::open(store.clone(), scann)?);
         let distilled = if models.derived_views_enabled()? {
@@ -237,6 +257,10 @@ impl MemoryEngine {
             scann,
             writers: Arc::default(),
             token_cache: Arc::default(),
+            context_vectors: Arc::new(context_vectors::ContextVectors::new(
+                path,
+                models.encoder.dimension(),
+            )),
             recompute_cache,
             models,
         })
@@ -247,16 +271,25 @@ impl MemoryEngine {
         &self,
         keep_recent_fp32: usize,
     ) -> Result<crate::CompactionStats> {
-        let stats = self.store.compact_sealed_vectors(keep_recent_fp32)?;
-        if stats.compacted_segments > 0 {
-            self.scann.after_commit();
-        }
-        Ok(stats)
+        self.compact_vectors_with(crate::CompactionOptions {
+            keep_recent_fp32,
+            ..Default::default()
+        })
     }
 
     /// Rotate the active segment and strip raw FP32 vectors from all sealed segments.
     pub fn compact_vectors(&self) -> Result<crate::CompactionStats> {
-        let stats = self.store.compact_vectors()?;
+        self.compact_vectors_with(crate::CompactionOptions {
+            rotate_active: true,
+            ..Default::default()
+        })
+    }
+
+    pub fn compact_vectors_with(
+        &self,
+        options: crate::CompactionOptions,
+    ) -> Result<crate::CompactionStats> {
+        let stats = self.store.compact_vectors_with(options)?;
         if stats.compacted_segments > 0 {
             self.scann.after_commit();
         }
@@ -264,18 +297,29 @@ impl MemoryEngine {
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
+        self.apply_batch(mutations, None)
+    }
+
+    /// Also reject changes to any target key since this snapshot, including
+    /// retractions that occurred while the caller or the encoder was busy.
+    pub fn apply_if_unchanged(&self, mutations: &[Mutation], since: u64) -> Result<u64> {
+        self.apply_batch(mutations, Some(since))
+    }
+
+    fn apply_batch(&self, mutations: &[Mutation], unchanged_since: Option<u64>) -> Result<u64> {
         let _foreground = self.models.foreground();
-        distilled::validate_originals(mutations)?;
-        let _sessions = self
+        crate::metadata::validate_originals(mutations)?;
+        let reservation = self
             .writers
-            .acquire(mutations, self.store.retrieval_snapshot()?.as_ref());
+            .acquire(mutations, self.store.retrieval_snapshot()?.as_ref())?;
         let snapshot = self.store.retrieval_snapshot()?;
         let mut sessions = snapshot.context.sessions.clone();
         let mut written = HashMap::new();
         let batch = self.encode_turns(&snapshot, &mut sessions, &mut written, mutations)?;
-        let revision = batch.commit(&self.store, mutations, mutations.len().max(1))?;
+        let revision = batch.commit(&self.store, mutations, unchanged_since)?;
         if !mutations.is_empty() {
             self.after_commit(mutations.len() > 1);
+            self.refresh_changes(&snapshot, &reservation);
         }
         Ok(revision)
     }
@@ -284,19 +328,21 @@ impl MemoryEngine {
     /// An error can leave a committed prefix. Use apply for a single atomic transaction.
     pub fn ingest(&self, mutations: &[Mutation]) -> Result<u64> {
         let _foreground = self.models.foreground();
-        distilled::validate_originals(mutations)?;
-        let _sessions = self
+        crate::metadata::validate_originals(mutations)?;
+        let reservation = self
             .writers
-            .acquire(mutations, self.store.retrieval_snapshot()?.as_ref());
+            .acquire(mutations, self.store.retrieval_snapshot()?.as_ref())?;
         let snapshot = self.store.retrieval_snapshot()?;
         let mut sessions = snapshot.context.sessions.clone();
         let mut written = HashMap::new();
-        crate::inference::ingest_encoded(
+        let result = crate::inference::ingest_encoded(
             &self.store,
             mutations,
             |batch| self.encode_turns(&snapshot, &mut sessions, &mut written, batch),
             || self.after_commit(true),
-        )
+        );
+        self.refresh_changes(&snapshot, &reservation);
+        result
     }
 
     pub fn revision(&self) -> Result<u64> {
@@ -305,6 +351,11 @@ impl MemoryEngine {
 
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
         self.store.get(key)
+    }
+
+    /// Return the snapshot revision and the head at that revision together.
+    pub fn get_with_revision(&self, key: &str) -> Result<(u64, Option<Record>)> {
+        self.store.get_with_revision(key)
     }
 
     pub fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
@@ -321,6 +372,11 @@ impl MemoryEngine {
 
     pub fn history(&self, key: &str) -> Result<Vec<crate::Version>> {
         self.store.history(key)
+    }
+
+    /// Read the directory revision and key history at one commit boundary.
+    pub fn history_with_revision(&self, key: &str) -> Result<(u64, Vec<crate::Version>)> {
+        self.store.history_with_revision(key)
     }
 
     fn after_commit(&self, bulk: bool) {
@@ -413,12 +469,43 @@ impl MemoryEngine {
         context: &QueryContext,
         mode: EvidenceMode,
     ) -> Result<SearchProfile> {
+        self.retrieve_with_tagged_context(question, k, context, mode, Default::default())
+            .map(|(profile, _)| profile)
+    }
+
+    /// Retrieve once, also returning recent active originals for each (tag, limit).
+    /// Context shares the ranked query's snapshot, namespace, tags and time cutoff.
+    /// Already ranked originals are not repeated in the returned context.
+    pub fn retrieve_with_tagged_context(
+        &self,
+        question: &str,
+        k: Option<usize>,
+        context: &QueryContext,
+        mode: EvidenceMode,
+        tagged: crate::TaggedContext<'_>,
+    ) -> Result<(SearchProfile, Vec<Record>)> {
         let _foreground = self.models.foreground();
         if k == Some(0) || question.trim().is_empty() {
-            return Ok(SearchProfile {
-                evidence_mode: mode,
-                ..Default::default()
-            });
+            let extra = if tagged.recent.is_empty() {
+                Vec::new()
+            } else {
+                let snapshot = self.store.retrieval_snapshot()?;
+                let snapshot = snapshot.for_query(context, tagged.exclude_tag);
+                let ids =
+                    snapshot.recent_tagged(&context.filter, tagged.recent, std::iter::empty());
+                if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    self.store.recalled_records(&ids)?
+                }
+            };
+            return Ok((
+                SearchProfile {
+                    evidence_mode: mode,
+                    ..Default::default()
+                },
+                extra,
+            ));
         }
         let mut side = self
             .distilled
@@ -426,7 +513,10 @@ impl MemoryEngine {
             .map(|d| d.snapshot())
             .unwrap_or_default();
         let (snapshot, heads, source_heads, revision) = self.store.retrieval_directories()?;
-        let snapshot = snapshot.for_query(context);
+        if let Some(tag) = tagged.exclude_tag {
+            side.exclude_tag(tag);
+        }
+        let snapshot = snapshot.for_query(context, tagged.exclude_tag);
         side.restrict_time(context, &snapshot);
         let base = self.scann.current();
         let read = distilled::ReadSnapshot {
@@ -439,13 +529,35 @@ impl MemoryEngine {
             heads: &heads,
             source_heads: &source_heads,
             revision: revision.revision(),
+            exclude_tag: tagged.exclude_tag,
             context,
             recomputer: Some(distilled::Recomputer {
+                context_vectors: &self.context_vectors,
                 encoder: &self.models.encoder,
                 options: self.models.recompute,
                 cache: self.recompute_cache.as_deref(),
             }),
         };
-        search::run(self, &read, question, k, mode)
+        let profile = search::run(self, &read, question, k, mode)?;
+        // A selected hybrid card already represents its source records.
+        // Avoid returning them again as recent background.
+        let ranked = profile.records.iter().flat_map(|r| {
+            let id = r.memory.id.as_str();
+            std::iter::once(id).chain(
+                profile
+                    .summary_sources
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            )
+        });
+        let ids = snapshot.recent_tagged(&context.filter, tagged.recent, ranked);
+        let extra = if ids.is_empty() {
+            Vec::new()
+        } else {
+            self.store.recalled_records(&ids)?
+        };
+        Ok((profile, extra))
     }
 }

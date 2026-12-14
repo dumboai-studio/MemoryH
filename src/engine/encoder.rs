@@ -118,6 +118,7 @@ impl DenseEncoder {
         dir: &Path,
         adapter: std::sync::Arc<dyn super::EmbeddingAdapter>,
     ) -> Result<Self> {
+        super::adapters::validate_space(adapter.marker(), adapter.dimension())?;
         Ok(Self {
             tokenizer: if matches!(
                 adapter.marker(),

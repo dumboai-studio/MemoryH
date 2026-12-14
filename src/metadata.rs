@@ -1,10 +1,10 @@
 //! Optional structured fields on a memory. Legacy records retain their original
 //! key, source and speaker conventions.
-use crate::{Error, Memory, Result};
+use crate::{Error, Memory, Mutation, Result};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MemoryMeta {
     pub session_id: Option<String>,
@@ -15,10 +15,77 @@ pub struct MemoryMeta {
     pub namespace: Option<String>,
     /// Host dictionary or NER output used for session-local entity inheritance.
     pub entities: Vec<String>,
+    /// Keep the recorded session and turn for provenance only. Independent
+    /// records never inherit context or participate in neighbour expansion.
+    pub standalone: bool,
+}
+
+// Preserve the existing JSON shape for ordinary memories. Positional
+// serializers need a value for every field, including a false flag.
+impl Serialize for MemoryMeta {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let show_flag = self.standalone || !serializer.is_human_readable();
+        let mut fields = serializer.serialize_struct("MemoryMeta", 7 + usize::from(show_flag))?;
+        fields.serialize_field("session_id", &self.session_id)?;
+        fields.serialize_field("turn_index", &self.turn_index)?;
+        fields.serialize_field("timestamp_ms", &self.timestamp_ms)?;
+        fields.serialize_field("role", &self.role)?;
+        fields.serialize_field("tags", &self.tags)?;
+        fields.serialize_field("namespace", &self.namespace)?;
+        fields.serialize_field("entities", &self.entities)?;
+        if show_flag {
+            fields.serialize_field("standalone", &self.standalone)?;
+        }
+        fields.end()
+    }
 }
 
 pub(crate) const PREFIX: &str = "\0memoryh/";
+/// Reserved for materialized views, even in a model-free primary store.
+pub const DERIVED_KEY_PREFIX: &str = "__derived__/";
+
+/// Check a public logical key before encoding documents or reserving a request.
+/// Existing WAL frames are decoded without applying new write restrictions.
+pub fn validate_original_key(key: &str) -> Result<()> {
+    if key.is_empty() {
+        return Err(Error::Conflict("empty memory key".into()));
+    }
+    if key.starts_with(PREFIX) {
+        return Err(Error::Conflict("reserved internal turn key".into()));
+    }
+    if key.starts_with(DERIVED_KEY_PREFIX) {
+        return Err(Error::Conflict(format!("reserved derived-view key {key}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_originals(batch: &[Mutation]) -> Result<()> {
+    for mutation in batch {
+        validate_original_key(mutation.key())?;
+    }
+    Ok(())
+}
+
 impl MemoryMeta {
+    // Older indexes supplied the missing session from the namespace prefix.
+    // Recognize precisely the spellings that could be misread that way.
+    pub(crate) fn scoped_empty_session(&self, key: &str) -> bool {
+        self.namespace.is_some()
+            && self.turn_index.is_none()
+            && !self.standalone
+            && key
+                .strip_prefix(':')
+                .or_else(|| key.strip_prefix("_c"))
+                .is_some_and(|digits| {
+                    digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && digits.parse::<u64>().is_ok()
+                })
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.namespace.as_ref().is_some_and(String::is_empty)
             || self.session_id.as_ref().is_some_and(String::is_empty)
@@ -34,10 +101,15 @@ impl MemoryMeta {
 
 // All index writers and query-time consumers use the same coordinate spelling.
 pub(crate) fn index_key<'a>(key: &'a str, meta: Option<&MemoryMeta>) -> Cow<'a, str> {
-    if key.starts_with("__derived__/") {
+    if key.starts_with(DERIVED_KEY_PREFIX) {
         return key.into();
     }
     let ns = meta.and_then(|m| m.namespace.as_deref()).unwrap_or("");
+    if meta.is_some_and(|m| m.standalone || m.scoped_empty_session(key)) {
+        // A separate internal key space prevents aliases with genuine turns.
+        // Terminate with a non-digit even for a host key such as "D:01".
+        return format!("{PREFIX}{}:{ns}/i/{key}~", ns.len()).into();
+    }
     let legacy = crate::retrieval::context::parse_turn(key);
     let explicit_session = meta.and_then(|m| m.session_id.as_deref());
     let explicit_turn = meta.and_then(|m| m.turn_index);
@@ -45,7 +117,8 @@ pub(crate) fn index_key<'a>(key: &'a str, meta: Option<&MemoryMeta>) -> Cow<'a, 
         let session = explicit_session
             .or_else(|| legacy.as_ref().map(|t| t.session))
             .unwrap_or(key);
-        if ns.is_empty() && !session.starts_with(PREFIX) && !session.starts_with("__derived__/") {
+        if ns.is_empty() && !session.starts_with(PREFIX) && !session.starts_with(DERIVED_KEY_PREFIX)
+        {
             if legacy.is_some_and(|t| {
                 t.session == session && t.number == n && t.width <= 1 && t.prefix.ends_with(':')
             }) {

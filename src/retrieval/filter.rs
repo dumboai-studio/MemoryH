@@ -26,7 +26,7 @@ impl MemoryFilter {
 #[derive(Clone, Default)]
 pub(super) struct Bitmap {
     pages: im::OrdMap<u64, u128>,
-    count: usize,
+    pub(super) count: usize,
 }
 impl Bitmap {
     pub(super) fn set(&mut self, n: u64, add: bool) {
@@ -48,6 +48,23 @@ impl Bitmap {
         self.pages
             .get(&(n / 128))
             .is_some_and(|bits| bits & (1u128 << (n % 128)) != 0)
+    }
+
+    fn include(&mut self, other: &Self) {
+        // Share the larger persistent posting and only copy pages touched by
+        // the smaller one, e.g. a handful of future rows plus a common tag.
+        if self.pages.len() < other.pages.len() {
+            let smaller = std::mem::replace(self, other.clone());
+            self.include(&smaller);
+            return;
+        }
+        for (&page, &bits) in &other.pages {
+            let added = bits & !self.page(page);
+            if added != 0 {
+                *self.pages.entry(page).or_default() |= added;
+                self.count += added.count_ones() as usize;
+            }
+        }
     }
 
     fn page_counts(&self, mask: impl Fn(u64) -> u128) -> impl Iterator<Item = usize> {
@@ -113,11 +130,219 @@ impl Times {
     }
 }
 
+/// Summary tags are an intersection for positive filters. For exclusions,
+/// also index tags carried by just some of a summary's immutable sources.
+/// These bitmaps share the summary index's numbering and snapshot lifetime.
+#[cfg(feature = "engine")]
+#[derive(Clone, Default)]
+pub(crate) struct SourceExclusions {
+    tags: im::HashMap<String, (Bitmap, Bitmap)>,
+    by_doc: im::HashMap<u64, Vec<String>>,
+}
+
+#[cfg(feature = "engine")]
+impl SourceExclusions {
+    pub fn insert(
+        &mut self,
+        index: &super::RetrievalIndex,
+        id: &str,
+        raw: &super::RetrievalIndex,
+        sources: &[(String, String)],
+    ) -> crate::Result<()> {
+        if sources.len() < 2 {
+            return Ok(());
+        }
+        let doc = index
+            .document(id)
+            .ok_or_else(|| crate::Error::Corrupt(format!("missing indexed summary {id}")))?;
+        let shared = index.facets.metadata.get(&doc.number);
+        let mut extra = BTreeSet::new();
+        for (_, source) in sources {
+            if let Some(fields) = raw
+                .document(source)
+                .and_then(|d| raw.facets.metadata.get(&d.number))
+            {
+                for tag in &fields.tags {
+                    if !shared.is_some_and(|fields| fields.tags.contains(tag)) {
+                        extra.insert(tag);
+                    }
+                }
+            }
+        }
+        if extra.is_empty() {
+            return Ok(());
+        }
+        for tag in &extra {
+            let (docs, vectors) = self.tags.entry((*tag).clone()).or_default();
+            docs.set(doc.number, true);
+            if let Some(row) = doc.vector {
+                vectors.set(row - 1, true);
+            }
+        }
+        self.by_doc
+            .insert(doc.number, extra.into_iter().cloned().collect());
+        Ok(())
+    }
+
+    pub fn remove(&mut self, index: &super::RetrievalIndex, id: &str) {
+        if self.by_doc.is_empty() {
+            return;
+        }
+        let Some(doc) = index.document(id) else {
+            return;
+        };
+        let Some(tags) = self.by_doc.remove(&doc.number) else {
+            return;
+        };
+        for tag in tags {
+            let (docs, vectors) = self.tags.get_mut(&tag).expect("registered source tag");
+            docs.set(doc.number, false);
+            if let Some(row) = doc.vector {
+                vectors.set(row - 1, false);
+            }
+            if docs.count == 0 {
+                self.tags.remove(&tag);
+            }
+        }
+    }
+
+    pub fn exclude(&self, index: &mut std::sync::Arc<super::RetrievalIndex>, tag: &str) {
+        super::RetrievalIndex::exclude_tag(index, tag);
+        if let Some((docs, vectors)) = self.tags.get(tag) {
+            let view = std::sync::Arc::make_mut(index);
+            view.facets.docs.hidden.include(docs);
+            view.facets.vectors.hidden.include(vectors);
+            view.tree = Default::default();
+        }
+    }
+}
+
 impl super::RetrievalIndex {
+    #[cfg(all(feature = "engine", test))]
+    pub(super) fn user_corpus(&self) -> LexicalScope {
+        let terms = self
+            .user_turns
+            .pages
+            .iter()
+            .map(|(&page, &bits)| self.names.terms(page, bits))
+            .sum();
+        LexicalScope::only(self.user_turns.clone(), terms, self.count)
+    }
+
+    /// Start a private view from a committed (unmasked) generation. Reuse
+    /// the two persistent postings without scanning every matching record.
+    /// Time restrictions and session inheritance are applied afterwards.
+    pub(crate) fn exclude_tag(index: &mut std::sync::Arc<Self>, tag: &str) {
+        if index.facets.docs.tags.contains_key(tag) {
+            std::sync::Arc::make_mut(index).hide_tag(tag);
+        }
+    }
+
+    fn hide_tag(&mut self, tag: &str) {
+        for groups in [&mut self.facets.docs, &mut self.facets.vectors] {
+            if let Some(posting) = groups.tags.get(tag) {
+                groups.hidden.include(posting);
+            }
+        }
+        // The global tree cache is keyed by positive filters only.
+        self.tree = Default::default();
+    }
+
+    /// Walk live tag postings in reverse insertion order, stopping at each
+    /// quota. The caller pins the same index (including time exclusions) for
+    /// both ranked retrieval and the unranked context. No record scan or
+    /// second scoring pass is needed.
+    pub(crate) fn recent_tagged<'a>(
+        &'a self,
+        filter: &MemoryFilter,
+        limits: &[(&str, usize)],
+        ranked: impl Iterator<Item = &'a str>,
+    ) -> Vec<String> {
+        if limits.is_empty() {
+            return Vec::new();
+        }
+        let groups = &self.facets.docs;
+        let mut ids = Vec::new();
+        let mut seen: BTreeSet<_> = ranked.collect();
+        for &(tag, mut left) in limits {
+            if left == 0 {
+                continue;
+            }
+            let mut scope = filter.clone();
+            scope.tags.push(tag.to_owned());
+            let Some(posting) = groups.smallest_posting(&scope) else {
+                continue;
+            };
+            'pages: for &page in posting.pages.keys().rev() {
+                let mut bits = groups.mask(page, &scope);
+                while bits != 0 {
+                    let bit = 127 - bits.leading_zeros();
+                    bits ^= 1u128 << bit;
+                    let id = &self.names[&(page * 128 + u64::from(bit))];
+                    // A ranked hit consumes a recency slot, but its body
+                    // must not be loaded from the WAL a second time.
+                    if seen.insert(id) {
+                        ids.push(id.to_owned());
+                    }
+                    left -= 1;
+                    if left == 0 {
+                        break 'pages;
+                    }
+                }
+            }
+        }
+        ids
+    }
+
     /// Apply a query-local bitmap before *either* channel chooses its top K.
     /// The pinned index and concurrent queries never see the exclusions.
     #[cfg(feature = "engine")]
-    pub(crate) fn for_query(&self, context: &crate::engine::QueryContext) -> Cow<'_, Self> {
+    pub(crate) fn for_query(
+        &self,
+        context: &crate::engine::QueryContext,
+        exclude_tag: Option<&str>,
+    ) -> Cow<'_, Self> {
+        let mut view = self.for_time(context);
+        if let Some(tag) = exclude_tag
+            && view.facets.docs.tags.contains_key(tag)
+        {
+            view.to_mut().hide_tag(tag);
+        }
+        let filter = &context.filter;
+        let mut view = Self::visible_context(view, filter);
+        // Filtered and default queries share one validity rule. Rows with
+        // a distinct query-only input are already in scoped_rows. Intersect
+        // the remaining live changes with visible documents before scoring.
+        if view.changed_docs.count != 0 {
+            let docs = &view.facets.docs;
+            let edits = &view.changed_docs;
+            let posting = if filter.tags.is_empty() && filter.namespace.is_none() {
+                edits
+            } else {
+                let Some(group) = docs.smallest_posting(filter) else {
+                    return view;
+                };
+                if group.pages.len() < edits.pages.len() {
+                    group
+                } else {
+                    edits
+                }
+            };
+            let mut rows: Vec<_> = posting
+                .matching(|p| edits.page(p) & docs.mask(p, filter))
+                .map(|n| (n, view.changes[&n].row))
+                .collect();
+            if !rows.is_empty() {
+                let local = view.to_mut();
+                local.scoped_rows.append(&mut rows);
+                local.scoped_rows.sort_unstable();
+            }
+        }
+        view
+    }
+
+    #[cfg(feature = "engine")]
+    fn for_time(&self, context: &crate::engine::QueryContext) -> Cow<'_, Self> {
         use std::ops::Bound::{Excluded, Unbounded};
         let mut view = Cow::Borrowed(self);
         if let Some(end) = context.cutoff_ms() {
@@ -131,7 +356,7 @@ impl super::RetrievalIndex {
                         view.to_mut().hide(id);
                     }
                 }
-                return Self::visible_context(view, &context.filter);
+                return view;
             }
             // Walk from both ends only until the shorter range runs out.
             // Early cutoffs can start with all dated rows hidden, then
@@ -140,8 +365,7 @@ impl super::RetrievalIndex {
             let past = ..=(end, u64::MAX);
             let future = (Excluded((end, u64::MAX)), Unbounded);
             let mut prefix = times.range(past);
-            let early = self.facets.docs.hidden.count == 0
-                && times.range(future).any(|_| prefix.next().is_none());
+            let early = times.range(future).any(|_| prefix.next().is_none());
             if early {
                 let masks = &mut view.to_mut().facets;
                 masks.docs.hidden = self.times.dated.clone();
@@ -149,6 +373,10 @@ impl super::RetrievalIndex {
                 for (&(_, n), &row) in times.range(past) {
                     masks.set_hidden(n, row, false);
                 }
+                // Preserve query exclusions (including undated rows) without
+                // visiting the entire future suffix when a tag is hidden.
+                masks.docs.hidden.include(&self.facets.docs.hidden);
+                masks.vectors.hidden.include(&self.facets.vectors.hidden);
             } else {
                 for (&(_, n), &row) in times.range(future) {
                     view.to_mut().facets.hide(n, row);
@@ -171,7 +399,7 @@ impl super::RetrievalIndex {
                 }
             }
         }
-        Self::visible_context(view, &context.filter)
+        view
     }
 
     /// A visible turn may otherwise inherit hidden names in BM25, a
@@ -238,13 +466,10 @@ impl super::RetrievalIndex {
         }
         view.to_mut().context.sessions = sessions;
         // A visible row can follow many hidden turns. Update its inherited
-        // terms and SQ8 validity once, after all exclusions are in place.
+        // terms and vector validity once, after all exclusions are in place.
         for doc in affected {
-            let key = view
-                .document_key(&view.names[&doc])
-                .expect("live session turn");
-            let names = view.context.sessions.context(key);
-            view.to_mut().refresh_context(doc, &names);
+            view.to_mut()
+                .refresh_context(doc, super::ContextView::Filtered);
         }
         view
     }
@@ -394,8 +619,140 @@ pub(super) struct Facets {
     pub metadata: im::HashMap<u64, MemoryFilter>,
     docs: Groups,
     vectors: Groups,
+    // Namespace-only queries can get both BM25 corpus statistics in O(1).
+    namespace_terms: im::HashMap<String, usize>,
+    named_terms: usize,
 }
+
+enum Documents {
+    All,
+    Only(Bitmap),
+    Except(Bitmap),
+}
+
+/// One corpus per pinned query, shared by every lexical variant. Positive
+/// filters and negative exclusions must affect BM25 weights as well as hits.
+pub(super) struct LexicalScope {
+    documents: Documents,
+    pub count: usize,
+    pub terms: usize,
+    pub selected: Option<Vec<u64>>,
+}
+
+impl LexicalScope {
+    pub fn all(count: usize, terms: usize) -> Self {
+        Self {
+            documents: Documents::All,
+            count,
+            terms,
+            selected: None,
+        }
+    }
+
+    fn only(docs: Bitmap, terms: usize, total: usize) -> Self {
+        if docs.count == total {
+            return Self::all(total, terms);
+        }
+        let selected =
+            (docs.count <= (total / 64).min(256)).then(|| docs.matching(|_| u128::MAX).collect());
+        Self {
+            count: docs.count,
+            terms,
+            selected,
+            documents: Documents::Only(docs),
+        }
+    }
+
+    pub fn restricted(&self) -> bool {
+        !matches!(self.documents, Documents::All)
+    }
+    pub fn mask(&self, page: u64) -> u128 {
+        match &self.documents {
+            Documents::All => u128::MAX,
+            Documents::Only(bits) => bits.page(page),
+            Documents::Except(bits) => !bits.page(page),
+        }
+    }
+    pub fn contains(&self, n: u64) -> bool {
+        self.mask(n / 128) & (1 << (n % 128)) != 0
+    }
+}
+
+impl super::RetrievalIndex {
+    pub(super) fn lexical_scope(&self, filter: &MemoryFilter) -> LexicalScope {
+        let facets = &self.facets;
+        if !facets.restricts(filter) {
+            return LexicalScope::all(self.count, self.total_terms);
+        }
+        let groups = &facets.docs;
+        if filter.namespace.is_none() && filter.tags.is_empty() {
+            // Avoid enumerating the unnamed namespace when only a handful
+            // of dated records are excluded. Do not double-count named rows.
+            let mut excluded = groups.named.clone();
+            excluded.include(&groups.hidden);
+            let mut terms = self.total_terms - facets.named_terms;
+            for (&page, &hidden) in &groups.hidden.pages {
+                let bits = hidden & !groups.named.page(page);
+                if bits != 0 {
+                    terms -= self.names.terms(page, bits);
+                }
+            }
+            return LexicalScope {
+                count: self.count - excluded.count,
+                terms,
+                selected: None,
+                documents: Documents::Except(excluded),
+            };
+        }
+        let Some(posting) = groups.smallest_posting(filter) else {
+            return LexicalScope::only(Bitmap::default(), 0, self.count);
+        };
+        if let Some(ns) = &filter.namespace
+            && filter.tags.is_empty()
+        {
+            let mut terms = facets.namespace_terms[ns];
+            let mut docs = posting.clone();
+            let smaller = if posting.pages.len() < groups.hidden.pages.len() {
+                posting
+            } else {
+                &groups.hidden
+            };
+            for &page in smaller.pages.keys() {
+                let current = posting.page(page);
+                let removed = current & groups.hidden.page(page);
+                if removed == 0 {
+                    continue;
+                }
+                terms -= self.names.terms(page, removed);
+                docs.count -= removed.count_ones() as usize;
+                if current == removed {
+                    docs.pages.remove(&page);
+                } else {
+                    docs.pages.insert(page, current & !removed);
+                }
+            }
+            return LexicalScope::only(docs, terms, self.count);
+        }
+        // Intersect once from the smallest posting. A rare tag only reads
+        // the lengths on its own pages, even with many hidden predecessors.
+        let mut docs = Bitmap::default();
+        let mut terms = 0;
+        for &page in posting.pages.keys() {
+            let bits = groups.mask(page, filter);
+            if bits != 0 {
+                docs.count += bits.count_ones() as usize;
+                docs.pages.insert(page, bits);
+                terms += self.names.terms(page, bits);
+            }
+        }
+        LexicalScope::only(docs, terms, self.count)
+    }
+}
+
 impl Facets {
+    pub(super) fn has_hidden(&self) -> bool {
+        self.docs.hidden.count != 0
+    }
     #[cfg(feature = "engine")]
     pub(super) fn hide(&mut self, n: u64, row: u64) {
         self.set_hidden(n, row, true);
@@ -408,19 +765,31 @@ impl Facets {
         }
     }
 
-    pub fn insert(&mut self, n: u64, row: Option<u64>, fields: MemoryFilter) {
+    pub fn insert(&mut self, n: u64, row: Option<u64>, len: usize, fields: MemoryFilter) {
         if fields.namespace.is_none() && fields.tags.is_empty() {
             return;
         }
         self.docs.update_fields(n, &fields, true);
+        if let Some(ns) = &fields.namespace {
+            self.named_terms += len;
+            *self.namespace_terms.entry(ns.clone()).or_default() += len;
+        }
         if let Some(g) = row {
             self.vectors.update_fields(g - 1, &fields, true);
         }
         self.metadata.insert(n, fields);
     }
-    pub fn remove(&mut self, n: u64, row: Option<u64>) {
+    pub fn remove(&mut self, n: u64, row: Option<u64>, len: usize) {
         if let Some(fields) = self.metadata.remove(&n) {
             self.docs.update_fields(n, &fields, false);
+            if let Some(ns) = &fields.namespace {
+                self.named_terms -= len;
+                if self.docs.spaces.contains_key(ns) {
+                    *self.namespace_terms.get_mut(ns).expect("live namespace") -= len;
+                } else {
+                    self.namespace_terms.remove(ns);
+                }
+            }
             if let Some(g) = row {
                 self.vectors.update_fields(g - 1, &fields, false);
             }
@@ -438,6 +807,7 @@ impl Facets {
 
     /// Reuse a sparse intersection for point lookups on very common terms.
     /// Stop counting as soon as the intersection would be too large.
+    #[cfg(any(feature = "engine", test))]
     pub(super) fn sparse_docs(&self, filter: &MemoryFilter, total: usize) -> Option<Vec<u64>> {
         if filter.namespace.is_none() && filter.tags.is_empty() {
             return None;

@@ -15,7 +15,9 @@ use super::history;
 use super::{Index, RecordLocation, log};
 use crate::{Error, Result, retrieval::sealed};
 
-const MAGIC: &[u8; 8] = b"MHIDX007";
+// v14 stores the rendered input fingerprint with each WAL vector. Stale
+// inputs can be reconstructed from live rows, without replaying provenance.
+const MAGIC: &[u8; 8] = b"MHIDX014";
 const FOOTER: usize = 20;
 const CHECK_BYTES: usize = 64 * 1024;
 
@@ -172,7 +174,11 @@ impl WalMapping {
             }
         };
         let start = usize::try_from(offset).map_err(|_| invalid())?;
-        if start < 4 || start.checked_add(byte_len).is_none_or(|end| end > map.len()) {
+        if start < 4
+            || start
+                .checked_add(byte_len)
+                .is_none_or(|end| end > map.len())
+        {
             return Err(invalid());
         }
         Ok((map.clone(), start))
@@ -401,6 +407,9 @@ impl Index {
         let Ok(loaded) = result else {
             return false;
         };
+        if !self.retrieval.valid_segment(&loaded.retrieval) {
+            return false;
+        }
         self.prefixes.seal(segment, loaded.through);
         self.install_checkpoint(loaded);
         true
@@ -419,11 +428,7 @@ impl Index {
                 .get_or_insert_with(|| self.heads.clone())
                 .seal(table);
         }
-        let index = Arc::make_mut(&mut self.retrieval);
-        for old in retired {
-            index.remove(&old);
-        }
-        index.install_segment(retrieval, false);
+        Arc::make_mut(&mut self.retrieval).restore_segment(retrieval, retired);
         self.heads.seal(edits.clone());
         self.by_id.seal(edits);
         self.versions.clear();
@@ -527,7 +532,7 @@ impl Index {
         self.by_id.seal(history);
         self.versions.clear();
         self.audits = Default::default();
-        Arc::make_mut(&mut self.retrieval).install_segment(loaded, true);
+        Arc::make_mut(&mut self.retrieval).seal_segment(loaded);
         Ok(())
     }
 }
@@ -578,7 +583,7 @@ struct Manifest {
     // cumulative hashes so cursors inside this prefix can still fast-forward.
     through: Vec<super::journal::Through>,
 }
-const MANIFEST: &str = ".memoryh-compaction-v7";
+const MANIFEST: &str = ".memoryh-compaction-v14";
 
 impl Manifest {
     fn read(path: &Path) -> Option<Self> {
@@ -624,12 +629,22 @@ impl Index {
             }
         }
         let loaded = read_checkpoint(&compact_path(dir, last.segment), last, (0, 0)).ok()?;
-        if manifest.through.last()? != &loaded.through {
+        if manifest.through.last()? != &loaded.through
+            || !self.retrieval.valid_segment(&loaded.retrieval)
+        {
             return None;
         }
         self.prefixes.sealed = manifest.through.into_iter().collect();
         self.install_checkpoint(loaded);
         Some(last.segment)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_checkpoints() -> Self {
+        Self {
+            delta: Some(Delta::default()),
+            ..Self::default()
+        }
     }
 }
 
@@ -852,9 +867,29 @@ mod tests {
         assert_eq!(reopened.get("host").unwrap().unwrap().memory.id, "v36");
         assert_eq!(reopened.history("host").unwrap().len(), 36);
         drop(reopened);
+        // Keep the WAL files in place. Copying them would invalidate their
+        // source fingerprints and mask acceptance of a stale v12 prefix.
+        let path = dir.join(".memoryh-compaction-v14");
+        let old = dir.join(".memoryh-compaction-v12");
+        fs::rename(&path, &old).unwrap();
+        assert_eq!(Index::for_checkpoints().resume_compacted(dir, 36), None);
+        fs::rename(old, &path).unwrap();
+        let compact = compact_path(dir, 32);
+        let mut bytes = fs::read(&compact).unwrap();
+        assert!(bytes.ends_with(b"MHIDX014"));
+        bytes
+            .last_chunk_mut::<8>()
+            .unwrap()
+            .copy_from_slice(b"MHIDX012");
+        // Replace the file without changing mappings held by pinned readers.
+        let current = dir.join("saved.mhc");
+        fs::rename(&compact, &current).unwrap();
+        fs::write(&compact, &bytes).unwrap();
+        assert_eq!(Index::for_checkpoints().resume_compacted(dir, 36), None);
+        fs::rename(current, compact).unwrap();
+        assert_eq!(Index::for_checkpoints().resume_compacted(dir, 36), Some(32));
         // Even a well-formed directory of sources cannot supply cursor
         // checkpoints if its checksum trailer has been corrupted.
-        let path = dir.join(MANIFEST);
         let mut bytes = fs::read(&path).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&path, bytes).unwrap();
@@ -909,6 +944,18 @@ mod tests {
         );
         assert!(store.apply(&[put("chat:1", "v3")]).is_err());
         assert_eq!(store.get("chat:01").unwrap().unwrap().memory.id, "v1");
+        #[cfg(any(feature = "engine", feature = "mcp"))]
+        for prefix in [None, Some("legacy/")] {
+            let error = crate::migration::ReservedKeyMap::plan(&store, prefix)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("revision 1")
+                    && error.contains("chat:01")
+                    && error.contains("chat_c1"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

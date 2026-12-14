@@ -1,0 +1,92 @@
+{
+  "dataset": "LongMemEval-S",
+  "completed_on": "2026-12-14",
+  "timezone": "Asia/Shanghai",
+  "source_commit": "b2b65da97d1f619bd5fd6a43f01a7fbb0bf78163",
+  "build_inputs_verified": 96,
+  "native_sha256": "7281f4c822baf06ae3d29e4163a9b34436601594a39365c0cc815b42aafde0e6",
+  "data_revision": "2ec2a557f339b6c0369619b1ed5793734cc87533",
+  "data_sha256": "08d8dad4be43ee2049a22ff5674eb86725d0ce5ff434cde2627e5e8e7e117894",
+  "everos_revision": "d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b",
+  "local_retrieval": {
+    "host": "Apple M4, 16 GiB",
+    "vector_storage": "compact_sq8",
+    "encoder": "Qwen3-Embedding-0.6B Q8_0",
+    "reranker": "Yuanbao-Reranker-0.6B Q8_0",
+    "planner": "Qwen3.5-2B Q4_K_M",
+    "local_schedule": "resident-serial-v1",
+    "vector_limit": 128,
+    "keyword_limit": 32,
+    "top_k": 20,
+    "turns": 246918,
+    "histories_built_from_scratch": 500,
+    "search_errors": 0,
+    "skipped_inventory_chunks": 13,
+    "inventory_fallback_questions": 2,
+    "questions_with_gold_sessions": 470,
+    "all_gold_sessions_at_5": 414,
+    "all_gold_sessions_at_10": 443,
+    "all_gold_sessions_at_20": 458,
+    "any_gold_session_at_20": 469,
+    "index_seconds": {
+      "p50": 44.865,
+      "p95": 47.408
+    },
+    "search_seconds": {
+      "p50": 12.186,
+      "p95": 21.311
+    }
+  },
+  "evaluation": {
+    "answer_prompt": "precise",
+    "grading_protocol": "hybrid",
+    "reader": "gpt-5.6-terra",
+    "reasoning_effort": "xhigh",
+    "judge": "gpt-4o-mini-2024-07-18",
+    "judge_temperature": 0,
+    "judge_runs": 1,
+    "mean_reader_input_tokens": 4907.708,
+    "new_answers_and_grades": {
+      "correct": 470,
+      "graded": 492
+    },
+    "reused_answers_and_grades": {
+      "correct": 6,
+      "graded": 8
+    },
+    "abstention_subset": {
+      "correct": 26,
+      "graded": 30
+    },
+    "by_category": {
+      "single-session-user": {
+        "correct": 69,
+        "graded": 70
+      },
+      "multi-session": {
+        "correct": 120,
+        "graded": 133
+      },
+      "single-session-preference": {
+        "correct": 30,
+        "graded": 30
+      },
+      "temporal-reasoning": {
+        "correct": 126,
+        "graded": 133
+      },
+      "knowledge-update": {
+        "correct": 76,
+        "graded": 78
+      },
+      "single-session-assistant": {
+        "correct": 55,
+        "graded": 56
+      }
+    },
+    "correct": 476,
+    "graded": 500,
+    "accuracy_percent": 95.2,
+    "task_average_percent": 96.5
+  }
+}

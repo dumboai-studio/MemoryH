@@ -46,7 +46,7 @@ impl Default for RecallOptions {
 }
 
 pub(crate) struct ScannLibrary {
-    pub(super) options: RecallOptions,
+    pub(crate) options: RecallOptions,
     path: PathBuf,
     native: OnceLock<Option<Arc<Native>>>,
 }

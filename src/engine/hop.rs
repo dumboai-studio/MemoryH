@@ -237,6 +237,7 @@ pub(super) struct Increment {
     pub recall: Duration,
     pub vector: Duration,
     pub recomputed_vectors: usize,
+    pub scoped_vectors: usize,
     pub recompute_time: Duration,
     pub scoring: super::ScoreStats,
 }
@@ -293,6 +294,7 @@ impl HopSearch<'_> {
                 lanes,
                 vector_time,
                 recomputed_vectors,
+                scoped_vectors,
                 recompute_time,
             },
             expansion,
@@ -364,6 +366,7 @@ impl HopSearch<'_> {
         }
         out.vector = vector_time;
         out.recomputed_vectors = recomputed_vectors;
+        out.scoped_vectors = scoped_vectors;
         out.recompute_time = recompute_time;
         out.lanes = lanes;
         out.recall = start.elapsed();

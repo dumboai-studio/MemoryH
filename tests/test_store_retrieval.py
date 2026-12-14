@@ -59,6 +59,41 @@ class StoreRetrievalTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "closed"):
             self.store.retrieve([("x", None)])
 
+    def test_reserved_key_rejects_the_whole_embedded_batch(self):
+        ordinary = ("ok", "ordinary", "local", "accepted", None)
+        reserved = ("bad", "__derived__/saved", "local", "reserved", None)
+        with self.assertRaisesRegex(ValueError, "reserved derived-view key"):
+            self.store.apply([ordinary, reserved], [[1, 0], [1, 0]])
+        self.store.apply([ordinary], [[1, 0]])
+        rows = self.store.retrieve([("accepted", None)], method="keywords")
+        self.assertEqual([(row["id"], row["revision"]) for row in rows], [("ok", 2)])
+
+    def test_standalone_preserves_coordinates_without_entity_inheritance(self):
+        turn = {"session_id": "plans", "turn_index": 7}
+        self.store.apply(
+            [("m1", "plans:7", "", "schedule", None),
+             ("m2", "legacy:7", "", "I met Barbara", None),
+             ("m3", "plans:8", "", "she owns a bakery", None)],
+            metadata=[turn, dict(turn, standalone=True), dict(turn, turn_index=8)],
+        )
+        rows = self.store.retrieve([("Barbara", None)], method="keywords")
+        self.assertEqual([r["id"] for r in rows], ["m2"])
+        self.assertTrue(rows[0]["metadata"]["standalone"])
+        self.assertEqual(rows[0]["metadata"]["session_id"], "plans")
+        self.assertEqual(rows[0]["metadata"]["turn_index"], 7)
+
+    def test_inherited_keyword_when_the_visible_bodies_have_no_tokens(self):
+        self.store.apply(
+            [("t1", "chat:1", "", "📅", None), ("t2", "chat:2", "", "👍", None)],
+            metadata=[{"tags": ["chat"], "entities": ["Barbara"]},
+                      {"tags": ["chat", "answer"]}],
+        )
+        for tag, expected in (("chat", ["t2"]), ("answer", [])):
+            with self.subTest(tag=tag):
+                rows = self.store.retrieve_filtered(
+                    [("Barbara", None)], method="keywords", tags=[tag])
+                self.assertEqual([r["id"] for r in rows], expected)
+
     def test_compact_writes_and_explicit_compaction(self):
         from memoryh_store import Store
 

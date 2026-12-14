@@ -136,6 +136,7 @@ fn handle(
                 "delivery_ms":profile.delivery_time.as_secs_f64()*1000.0,
                 "rollup_ms":profile.rollup_time.as_secs_f64()*1000.0,
                 "vector_ms":profile.vector.as_secs_f64()*1000.0,
+                "scoped_vectors":profile.scoped_vectors,
                 "recomputed_vectors":profile.recomputed_vectors,
                 "recompute_ms":profile.recompute_time.as_secs_f64()*1000.0,
                 "rerank_ms":profile.rerank.as_secs_f64()*1000.0,

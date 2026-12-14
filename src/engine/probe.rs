@@ -6,8 +6,6 @@ pub(super) const SIZE: usize = 16;
 
 pub(super) struct Probe {
     pub pool: RecallPool,
-    records: Vec<Record>,
-    scores: Vec<f32>,
     pub recall: Duration,
 }
 
@@ -42,8 +40,6 @@ impl Probe {
         };
         if pool.ids.len() <= min_candidates {
             return Ok(Self {
-                records: Vec::new(),
-                scores: Vec::new(),
                 pool,
                 recall: start.elapsed(),
             });
@@ -58,7 +54,10 @@ impl Probe {
         let records = read.records(&ids, &Default::default())?;
         let recall = start.elapsed();
         let indices: Vec<_> = (0..records.len()).collect();
-        let scores = score_originals(
+        // Memoize only exact model inputs. The plan may add keywords,
+        // neighbours or summaries, changing both admission and passages.
+        // Failures here are retried by the authoritative scoring wave.
+        let _ = score_originals(
             engine,
             read.context,
             question,
@@ -66,36 +65,8 @@ impl Probe {
             &indices,
             scoring,
             memo,
-        )
-        .unwrap_or_default();
-        Ok(Self {
-            records,
-            scores,
-            pool,
-            recall,
-        })
-    }
-
-    pub fn into_scores(self) -> (RecallPool, std::collections::HashMap<String, f32>) {
-        (
-            self.pool,
-            self.records
-                .into_iter()
-                .zip(self.scores)
-                .map(|(r, s)| (r.memory.id, s))
-                .collect(),
-        )
-    }
-
-    pub fn covers(&self, question: &str, plan: &splitter::Plan, k: usize, confidence: f32) -> bool {
-        plan.intent == QueryIntent::Lookup
-            && !plan.bridge_needed
-            && plan.variants.len() == 1
-            && self.records.len() >= k
-            && self.records.iter().zip(&self.scores).any(|(r, &score)| {
-                score >= confidence.max(4.5)
-                    && lookup_covered(question, &plan.keywords, &r.memory.body)
-            })
+        );
+        Ok(Self { pool, recall })
     }
 }
 
@@ -153,7 +124,6 @@ pub(super) fn planner_fallback(
     } = work;
     let start = Instant::now();
     profile.probe_pairs = scoring.pairs;
-    profile.probe_accepted = probe.as_ref().is_some_and(|p| !p.scores.is_empty());
     profile.variants = crate::query_variants(question)
         .into_iter()
         .map(str::to_owned)
@@ -168,9 +138,9 @@ pub(super) fn planner_fallback(
         })
         .collect();
     let recall = |queries: &[Query]| read.recall_raw(queries);
-    let (mut pool, mut scores) = if let Some(probe) = probe {
+    let mut pool = if let Some(probe) = probe {
         profile.recall = probe.recall;
-        let (mut pool, scores) = probe.into_scores();
+        let mut pool = probe.pool;
         if queries.len() > 1 {
             let other = recall(&queries[1..])?;
             pool.ids.extend(other.ids);
@@ -179,11 +149,12 @@ pub(super) fn planner_fallback(
             pool.lanes.extend(other.lanes);
             pool.vector_time += other.vector_time;
             pool.recomputed_vectors += other.recomputed_vectors;
+            pool.scoped_vectors += other.scoped_vectors;
             pool.recompute_time += other.recompute_time;
         }
-        (pool, scores)
+        pool
     } else {
-        (recall(&queries)?, HashMap::new())
+        recall(&queries)?
     };
     pool.ids = fusion_order(&pool.ids, &pool.lanes)
         .into_iter()
@@ -194,6 +165,7 @@ pub(super) fn planner_fallback(
     profile.recall_lanes = pool.lanes;
     profile.vector = pool.vector_time;
     profile.recomputed_vectors = pool.recomputed_vectors;
+    profile.scoped_vectors = pool.scoped_vectors;
     profile.recompute_time = pool.recompute_time;
     profile.recall += start.elapsed();
 
@@ -203,30 +175,28 @@ pub(super) fn planner_fallback(
     } else {
         records.len()
     };
-    let remaining: Vec<_> = (0..records.len())
-        .filter(|&i| !scores.contains_key(&records[i].memory.id))
-        .take(limit.saturating_sub(scores.len()))
-        .collect();
+    // Fusion decides the budget even when the probe saw a different
+    // subset. ScoreMemo reuses only passages rendered with the same context.
+    let admitted: Vec<_> = (0..records.len().min(limit)).collect();
+    let scored = score_originals(
+        engine,
+        read.context,
+        question,
+        &records,
+        &admitted,
+        &mut scoring,
+        &mut memo,
+    )
+    .ok();
+    profile.probe_accepted = scored.is_some() && scoring.memo_hits > 0;
+    let scores = scored.unwrap_or_default();
     profile.first_pass_rerank_calls =
-        usize::from(profile.probe_pairs > 0) + usize::from(!remaining.is_empty());
-    if !remaining.is_empty()
-        && let Ok(additional) = score_originals(
-            engine,
-            read.context,
-            question,
-            &records,
-            &remaining,
-            &mut scoring,
-            &mut memo,
-        )
-    {
-        scores.extend(
-            remaining
-                .into_iter()
-                .zip(additional)
-                .map(|(i, s)| (records[i].memory.id.clone(), s)),
-        );
-    }
+        usize::from(profile.probe_pairs > 0) + usize::from(scoring.pairs > profile.probe_pairs);
+    let scores: HashMap<_, _> = records
+        .iter()
+        .zip(scores)
+        .map(|(r, s)| (r.memory.id.clone(), s))
+        .collect();
     // A stable sort preserves reciprocal-rank fusion for ties and unscored rows.
     let mut records = records;
     records.sort_by(|a, b| {
@@ -258,7 +228,7 @@ pub(super) fn planner_fallback(
     .build(
         &records,
         &(0..records.len()).collect::<Vec<_>>(),
-        |ids| engine.store.recalled_records(ids),
+        |ids| read.originals(ids),
         question,
         &[],
     )?;

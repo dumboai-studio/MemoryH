@@ -9,7 +9,9 @@ pub(super) struct DocNames(im::HashMap<u64, Arc<Page>>);
 #[derive(Clone, Default)]
 struct Page {
     slots: Vec<Option<Arc<str>>>,
-    live: usize,
+    lengths: Vec<u32>,
+    live: u128,
+    terms: usize,
 }
 
 impl DocNames {
@@ -18,24 +20,48 @@ impl DocNames {
             .values()
             .flat_map(|page| page.slots.iter().filter_map(Option::as_deref))
     }
-    pub fn insert(&mut self, doc: u64, name: Arc<str>) {
+    pub fn insert(&mut self, doc: u64, name: Arc<str>, length: usize) {
         let page = Arc::make_mut(self.0.entry(doc / PAGE).or_default());
         let slot = (doc % PAGE) as usize;
         if page.slots.len() <= slot {
             page.slots.resize(slot + 1, None);
+            page.lengths.resize(slot + 1, 0);
         }
-        if page.slots[slot].replace(name).is_none() {
-            page.live += 1;
-        }
+        debug_assert!(page.slots[slot].is_none());
+        page.slots[slot] = Some(name);
+        page.live |= 1 << slot;
+        page.lengths[slot] = length as u32;
+        page.terms += length;
     }
     pub fn remove(&mut self, doc: &u64) {
         let key = *doc / PAGE;
         let page = Arc::make_mut(self.0.get_mut(&key).expect("live document page"));
-        page.slots[(*doc % PAGE) as usize] = None;
-        page.live -= 1;
+        let slot = (*doc % PAGE) as usize;
+        page.slots[slot] = None;
+        page.live &= !(1 << slot);
+        page.terms -= std::mem::take(&mut page.lengths[slot]) as usize;
         if page.live == 0 {
             self.0.remove(&key);
         }
+    }
+    pub fn live_mask(&self, page: u64) -> u128 {
+        self.0.get(&page).map_or(0, |p| p.live)
+    }
+
+    /// Lengths are available even after the forward table is frozen. A full
+    /// page takes one lookup, and a partial page touches only matching slots.
+    pub fn terms(&self, page: u64, mut bits: u128) -> usize {
+        let page = &self.0[&page];
+        debug_assert_eq!(bits & !page.live, 0);
+        if bits == page.live {
+            return page.terms;
+        }
+        let mut terms = 0;
+        while bits != 0 {
+            terms += page.lengths[bits.trailing_zeros() as usize] as usize;
+            bits &= bits - 1;
+        }
+        terms
     }
     pub(super) fn get(&self, doc: u64) -> Option<&str> {
         self.shared(doc).map(AsRef::as_ref)
@@ -78,11 +104,14 @@ impl VectorIds {
         self.overflow.remove(k);
     }
     pub fn get(&self, k: &u64) -> u64 {
-        let n = self.small[k];
+        self.try_get(k).expect("live vector generation")
+    }
+    pub fn try_get(&self, k: &u64) -> Option<u64> {
+        let n = *self.small.get(k)?;
         if n == u32::MAX {
-            self.overflow[k]
+            self.overflow.get(k).copied()
         } else {
-            u64::from(n)
+            Some(u64::from(n))
         }
     }
     #[cfg(feature = "engine")]
