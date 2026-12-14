@@ -7,10 +7,11 @@
 ## 目录
 
 - [1. LongMemEval-S 端到端评测（95.2%）](#1-longmemeval-s-端到端评测)
-- [2. 存储内核、向量扫描与推理微基准](#2-存储内核向量扫描与推理微基准)
-- [3. 评测软硬件环境与分阶段耗时](#3-评测软硬件环境与分阶段耗时)
-- [4. 专项基准与历史演进报告索引](#4-专项基准与历史演进报告索引)
-- [5. 全套测试与基准复现命令](#5-全套测试与基准复现命令)
+- [2. LoCoMo 端到端评测（94.81%）](#2-locomo-端到端评测)
+- [3. 存储内核、向量扫描与推理微基准](#3-存储内核向量扫描与推理微基准)
+- [4. 评测软硬件环境与分阶段耗时](#4-评测软硬件环境与分阶段耗时)
+- [5. 专项基准与历史演进报告索引](#5-专项基准与历史演进报告索引)
+- [6. 全套测试与基准复现命令](#6-全套测试与基准复现命令)
 
 ---
 
@@ -86,7 +87,32 @@ MemoryH 在原版 LongMemEval-S 上答对 **476/500** 题，六类准确率的�
 
 ---
 
-## 2. 存储内核、向量扫描与推理微基准
+## 2. LoCoMo 端到端评测
+
+### 2026-12-14 · Apple M5 Max（128 GiB）· 1,460/1,540（94.81%）
+
+MemoryH 在 10 组英文对话中答对 **1,460 / 1,540 题（94.81%）**。评测使用提交 [`c511f56`](https://github.com/elloray/MemoryH/commit/c511f568fc7ac1b535b8ccfb0927f73d018f8c8d)，在 Apple M5 Max（128 GiB 统一内存）上为每组对话独立建库，沿用 [Mem0 的 LoCoMo 提示词与评分规则](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py)，每题最多检索 200 条记忆（排除对抗题）。作答使用 GPT-5.4（`medium`），每题平均输入 **9,263** tokens；裁判使用 GPT-5.4（默认推理强度，单次判分）。
+
+| 系统 | 作答模型 | 裁判模型 | 正确 / 总题数 | 准确率 |
+| --- | --- | --- | ---: | ---: |
+| **MemoryH（`c511f56`）** | GPT-5.4（`medium`） | GPT-5.4，单次判分 | **1,460 / 1,540** | **94.81%** |
+| [Zep](https://www.getzep.com/research/memory-benchmarks/) | GPT-5.4（`medium`） | GPT-5.4 | 1,459 / 1,540 | 94.74% |
+| [Mem0 Platform（Top 200）](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/README.md#locomo) | 汇总未注明 | 汇总未注明 | 1,425 / 1,540 | 92.53% |
+| [ContextStream](https://www.contextstream.io/benchmarks) | Claude Opus 5.5 | GPT-4o-mini，三次多数表决 | 1,474 / 1,540 | 95.71% |
+
+分题型对比采用 [Mem0 公开的 Top 200 逐题记录](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/results/platform/locomo_results.json)（GPT-5 作答与判分，正确 1,410 题、错误 129 题、运行错误 1 题）：
+
+| 题型 | MemoryH | Mem0 逐题记录 |
+| --- | ---: | ---: |
+| 单跳 | 811 / 841（96.43%） | 776 / 841（92.27%） |
+| 多跳 | 267 / 282（94.68%） | 263 / 282（93.26%） |
+| 时间推理 | 305 / 321（95.02%） | 298 / 321（92.83%） |
+| 开放域 | 77 / 96（80.21%） | 73 / 96（76.04%） |
+| **合计** | **1,460 / 1,540（94.81%）** | **1,410 / 1,540（91.56%）** |
+
+---
+
+## 3. 存储内核、向量扫描与推理微基准
 
 | 评测维度 | 测试路径 / 规模 | 实测核心指标 | 对照收益与资源占用 |
 | --- | --- | --- | --- |
@@ -113,11 +139,11 @@ MemoryH 在原版 LongMemEval-S 上答对 **476/500** 题，六类准确率的�
 
 ---
 
-## 3. 评测软硬件环境与分阶段耗时
+## 4. 评测软硬件环境与分阶段耗时
 
 本节记录 `44fa3eb` 在 16 GB M4 上的历史配置与计时。
 
-### 3.1 评测软硬件与本机模型栈
+### 4.1 评测软硬件与本机模型栈
 
 | 维度 | 配置详情 |
 | --- | --- |
@@ -127,7 +153,7 @@ MemoryH 在原版 LongMemEval-S 上答对 **476/500** 题，六类准确率的�
 | **本机模型栈（共 2.42 GiB）** | **规划/追索/清点/蒸馏**：`Qwen3.5-2B`（`Q4_K_M` GGUF，1.20 GiB，4 并发槽位，`--cache-prompt`）<br>**稠密编码**：`Qwen3-Embedding-0.6B`（`Q8_0` GGUF，610 MiB，1,024 维 LAST pooling，`ggml-metal` 双实例）<br>**交叉重排**：`Yuanbao-Reranker-0.6B`（`Q8_0` GGUF，610 MiB，`yes − no` logit 差，前缀 KV 共享，batch 16） |
 | **作答与裁判协议** | 作答模型 `gpt-5.6-terra`（`reasoning_effort="xhigh"`，上限 `32,768` tokens）；裁判模型 `gpt-4o-mini-2024-07-18`（温度 `0`，单次 hybrid 判分） |
 
-### 3.2 LongMemEval-S 500 题本机建库与各阶段耗时分布
+### 4.2 LongMemEval-S 500 题本机建库与各阶段耗时分布
 
 | 阶段 | P50（中位数） | 均值 | P95 | 说明 |
 | --- | ---: | ---: | ---: | --- |
@@ -139,7 +165,7 @@ MemoryH 在原版 LongMemEval-S 上答对 **476/500** 题，六类准确率的�
 
 ---
 
-## 4. 专项基准与历史演进报告索引
+## 5. 专项基准与历史演进报告索引
 
 - **存储与并发写入**：[并发组提交基准报告](../benchmarks/reports/group-commit-results.md) · [SQLite 读写对照报告](../benchmarks/reports/storage-results.md) · [4 KiB 块缓存报告](../benchmarks/reports/storage-block-results.md)
 - **混合检索与重排演进**：[ScaNN 分区索引报告](../benchmarks/reports/scann-results.md) · [Yuanbao 重排对照报告](../benchmarks/reports/yuanbao-results.md) · [早期 Qwen 基线报告](../benchmarks/reports/qwen-results.md) · [中文 21 题逐题报告（Top-3 100% 命中，0 旧版本误召回）](../benchmarks/reports/results.md)
@@ -148,9 +174,9 @@ MemoryH 在原版 LongMemEval-S 上答对 **476/500** 题，六类准确率的�
 
 ---
 
-## 5. 全套测试与基准复现命令
+## 6. 全套测试与基准复现命令
 
-### 5.1 单元测试与集成测试（无需外部模型）
+### 6.1 单元测试与集成测试（无需外部模型）
 
 ```sh
 # 1. 纯存储与混合检索内核测试
@@ -163,7 +189,7 @@ cargo test --locked --all-features
 python3 -m unittest discover -s tests
 ```
 
-### 5.2 LongMemEval-S 复现
+### 6.2 LongMemEval-S 复现
 
 以下命令使用常驻 Metal 进程与 `CompactSq8`，从空库运行 500 题。请选择新的输出目录。最后一条命令会调用 OpenAI API 作答和判分并产生费用，评测脚本从本机的 `~/.config/memoryh/longmemeval-api-key` 读取密钥。如有历史结果，可在运行前按下文配置 `MEMORYH_EVEROS_BASELINE` 以复用完全匹配的记录。
 
@@ -205,7 +231,7 @@ macOS 新构建的 GGML 默认每个窗口容纳 4096 个有效 token，Embeddin
   uv run --script benchmarks/suites/longmemeval/longmemeval_session.py --data "$LME_DIR/longmemeval_s_cleaned.json" --official-dir "$LME_DIR" --out "$RUN_DIR" --follow-qa --budget 45
   ```
 
-### 5.3 LongMemEval-V2 Small 复现
+### 6.3 LongMemEval-V2 Small 复现
 
 支持 Web（240 题）与 Enterprise（211 题）多模态轨迹状态检索及官方 LAFS Gain 榜单对比：
 
@@ -216,7 +242,7 @@ done
 python benchmarks/suites/longmemeval/longmemeval_v2.py compare
 ```
 
-### 5.4 中文定向用例、LoCoMo 与存储 / 百万向量微基准
+### 6.4 中文定向用例、LoCoMo 与存储 / 百万向量微基准
 
 ```sh
 # 中文日期、比较、建议与清点定向用例验证
