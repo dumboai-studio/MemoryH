@@ -76,7 +76,6 @@ Both cutoffs score the source session IDs of retrieved turns, not exact evidence
 
 | System | LongMemEval-S release | All gold sessions | Any gold session |
 | :--- | :--- | ---: | ---: |
-| **MemoryH (local retrieval on M4)** | Original | **93.19%** | **98.30%** |
 | **MemoryH (local retrieval on M4)** | Cleaned | **93.19%** | **98.30%** |
 | [Palace](https://dev.to/icegaming/how-i-measure-coding-agent-memory-retrieval-including-where-it-fails-5dl3) | Cleaned | 90.0% | 98.7% |
 | [MemHouse](https://memhouse.org/docs/benchmarks/) | Cleaned | 91.7% | 99.1% |

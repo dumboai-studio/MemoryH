@@ -76,7 +76,6 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 
 | 系统 | LongMemEval-S 版本 | 找齐全部 | 命中任一 |
 | :--- | :--- | ---: | ---: |
-| **MemoryH（M4 本地检索）** | 原版 | **93.19%** | **98.30%** |
 | **MemoryH（M4 本地检索）** | Cleaned | **93.19%** | **98.30%** |
 | [Palace](https://dev.to/icegaming/how-i-measure-coding-agent-memory-retrieval-including-where-it-fails-5dl3) | Cleaned | 90.0% | 98.7% |
 | [MemHouse](https://memhouse.org/docs/benchmarks/) | Cleaned | 91.7% | 99.1% |
