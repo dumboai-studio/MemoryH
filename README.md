@@ -56,11 +56,21 @@ All 500 multi-session histories (246,918 turns) are indexed from scratch and ret
 | [EverOS Baseline](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | Multi-round recall, up to 20 episodes | Gemini 3.6 Flash | — | 94.0% | — |
 | [Official BM25](benchmarks/reports/longmemeval-results.md) | Session BM25, top 5 full sessions | `gpt-4o-2024-08-06` | 14,312 | 366/500 (73.2%) | 75.1% |
 
-<sub>End-to-end scores reflect each system paired with its respective reader model. Task-Avg is the unweighted mean across all six categories. On the 470 non-abstention questions, All-Gold Recall@20 reached **458/470 (97.45%)**.</sub>
+<sub>End-to-end scores reflect each system paired with its respective reader model. Task-Avg is the unweighted mean across all six categories.</sub>
 
 | Single-Session User | Preference | Assistant | Knowledge Update | Temporal Reasoning | Multi-Session | Overall |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 69/70 (98.6%) | 30/30 (100%) | 55/56 (98.2%) | 76/78 (97.4%) | 126/133 (94.7%) | 120/133 (90.2%) | **476/500 (95.2%)** |
+
+**Retrieval recall.** Scored separately from question answering on the 470 non-abstention questions in the original LongMemEval-S split.
+
+| Retrieval cutoff | All gold sessions found | At least one gold session found |
+| :--- | ---: | ---: |
+| **Top 5 distinct sessions** | **438/470 (93.19%)** | **462/470 (98.30%)** |
+| Top 5 raw turns | 414/470 (88.09%) | 461/470 (98.09%) |
+| Top 20 raw turns | 458/470 (97.45%) | 469/470 (99.79%) |
+
+Both cutoffs score the source session IDs of retrieved turns, not exact evidence turns. The distinct-session cutoff scans the same ranked turn list, skipping repeat sessions until it has five distinct IDs, following the [LongMemEval turn-to-session convention](https://github.com/xiaowu0162/LongMemEval/blob/main/src/retrieval/eval_utils.py#L28-L41). This accounts for 24 more all-gold hits than cutting the list at five raw turns, without changing the ranking.
 
 ### LoCoMo
 
