@@ -72,6 +72,19 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 
 两种口径都按发言的来源会话 ID 计分，不检查是否命中标注的具体发言。会话级按 [LongMemEval 官方的发言转会话口径](https://github.com/xiaowu0162/LongMemEval/blob/main/src/retrieval/eval_utils.py#L28-L41)，沿原排序跳过重复会话，直到取到 5 个不同会话。相比截取前 5 条发言，这样多找齐了 24 题，检索排序没有变化。
 
+**会话级 @5：各项目公开结果**
+
+| 系统 | LongMemEval-S 版本 | 找齐全部 | 命中任一 |
+| :--- | :--- | ---: | ---: |
+| **MemoryH（M4 本地检索）** | 原版 | **93.19%** | **98.30%** |
+| [Palace](https://dev.to/icegaming/how-i-measure-coding-agent-memory-retrieval-including-where-it-fails-5dl3) | Cleaned | 90.0% | 98.7% |
+| [MemHouse](https://memhouse.org/docs/benchmarks/) | Cleaned | 91.7% | 99.1% |
+| [gbrain v0.60.806.0](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md#table-3-retrieval--470-q-strict-evidence-recall5) | 报告未注明 | 94.89% | 99.79% |
+| [Grove](https://x-arc.ai/releases/grove/benchmark/grove-longmemeval-xarc.pdf?v=20261022#page=2) | Cleaned | 96.17% | 99.36% |
+| [Attemory (9B)](https://github.com/AttemorySystem/attemory/blob/main/benchmarks/LongMemEval.md#benchmark-results) | Cleaned | 96.38% | — |
+
+各项目均统计 470 道非拒答题，但数据版本、检索配置和硬件并不统一。这些是各项目公布的检索结果，不是同条件横测，也不是问答准确率。「—」表示来源未报告。
+
 ### LoCoMo
 
 在 10 组英文对话共 **1,540 题**（排除对抗题）上为每组对话独立建库并在 **Apple M5 Max（128 GiB）** 上评测，沿用 [Mem0 的 LoCoMo 提示词与评分规则](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py)，每题最多检索 200 条记忆，作答平均输入 **9,263** tokens。

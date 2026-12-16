@@ -72,6 +72,19 @@ All 500 multi-session histories (246,918 turns) are indexed from scratch and ret
 
 Both cutoffs score the source session IDs of retrieved turns, not exact evidence turns. The distinct-session cutoff scans the same ranked turn list, skipping repeat sessions until it has five distinct IDs, following the [LongMemEval turn-to-session convention](https://github.com/xiaowu0162/LongMemEval/blob/main/src/retrieval/eval_utils.py#L28-L41). This accounts for 24 more all-gold hits than cutting the list at five raw turns, without changing the ranking.
 
+**Session-level recall@5: reported results**
+
+| System | LongMemEval-S release | All gold sessions | Any gold session |
+| :--- | :--- | ---: | ---: |
+| **MemoryH (local retrieval on M4)** | Original | **93.19%** | **98.30%** |
+| [Palace](https://dev.to/icegaming/how-i-measure-coding-agent-memory-retrieval-including-where-it-fails-5dl3) | Cleaned | 90.0% | 98.7% |
+| [MemHouse](https://memhouse.org/docs/benchmarks/) | Cleaned | 91.7% | 99.1% |
+| [gbrain v0.60.806.0](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md#table-3-retrieval--470-q-strict-evidence-recall5) | Not specified in report | 94.89% | 99.79% |
+| [Grove](https://x-arc.ai/releases/grove/benchmark/grove-longmemeval-xarc.pdf?v=20261022#page=2) | Cleaned | 96.17% | 99.36% |
+| [Attemory (9B)](https://github.com/AttemorySystem/attemory/blob/main/benchmarks/LongMemEval.md#benchmark-results) | Cleaned | 96.38% | — |
+
+Each report scores 470 non-abstention questions, but dataset releases, retrieval setups, and hardware are not matched. These are independently reported retrieval scores, not a controlled head-to-head or QA accuracy. “—” means not reported.
+
 ### LoCoMo
 
 Evaluated across **1,540 questions** in 10 English conversations (excluding adversarial questions), with each conversation indexed independently on an **Apple M5 Max (128 GiB)**. Following the [Mem0 LoCoMo prompts and scoring rules](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py) with up to 200 retrieved memories per question, the reader averaged **9,263** input tokens.
