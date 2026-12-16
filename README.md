@@ -77,13 +77,29 @@ Both cutoffs score the source session IDs of retrieved turns, not exact evidence
 | System | LongMemEval-S release | All gold sessions | Any gold session |
 | :--- | :--- | ---: | ---: |
 | **MemoryH (local retrieval on M4)** | Original | **93.19%** | **98.30%** |
+| **MemoryH (local retrieval on M4)** | Cleaned | **93.19%** | **98.30%** |
 | [Palace](https://dev.to/icegaming/how-i-measure-coding-agent-memory-retrieval-including-where-it-fails-5dl3) | Cleaned | 90.0% | 98.7% |
 | [MemHouse](https://memhouse.org/docs/benchmarks/) | Cleaned | 91.7% | 99.1% |
-| [gbrain v0.60.806.0](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md#table-3-retrieval--470-q-strict-evidence-recall5) | Not specified in report | 94.89% | 99.79% |
+| [gbrain v0.60.806.0](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md#table-3-retrieval--470-q-strict-evidence-recall5) | Cleaned | 94.89% | 99.79% |
 | [Grove](https://x-arc.ai/releases/grove/benchmark/grove-longmemeval-xarc.pdf?v=20261022#page=2) | Cleaned | 96.17% | 99.36% |
 | [Attemory (9B)](https://github.com/AttemorySystem/attemory/blob/main/benchmarks/LongMemEval.md#benchmark-results) | Cleaned | 96.38% | — |
 
-Each report scores 470 non-abstention questions, but dataset releases, retrieval setups, and hardware are not matched. These are independently reported retrieval scores, not a controlled head-to-head or QA accuracy. “—” means not reported.
+The Cleaned rows use the same named split and score 470 non-abstention questions, but retrieval setups and hardware are not matched. These are independently reported retrieval scores, not a controlled head-to-head or QA accuracy. “—” means not reported.
+
+### LongMemEval-S Cleaned retrieval and reranker ablation
+
+We reran local retrieval on an Apple M4 (16 GiB) using the [official Cleaned split](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/blob/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json). The run covered 500 questions; retrieval scores exclude the 30 abstention questions. The full pipeline recovered all gold sessions for **438/470 (93.19%)** and any gold session for **462/470 (98.30%)** among the first five distinct sessions. Its exact evidence-turn All@5 was **348/470 (74.04%)**. No answer generation or grading was run on Cleaned.
+
+The paired replay compared BM25 + vector reciprocal-rank fusion (RRF) with Yuanbao reranking on the **same first-pass candidate pool**, before follow-up retrieval and final selection. Each recall lane took up to 128 vector and 32 BM25 hits. This isolates first-pass ranking; it does not measure the full pipeline with reranking switched off.
+
+| Retrieval metric | Fusion only | + Yuanbao | Difference | Improved / regressed |
+| :--- | ---: | ---: | ---: | ---: |
+| Distinct sessions, All@5 | 430/470 (91.49%) | 435/470 (92.55%) | +1.06 pp | 6 / 1 |
+| Distinct sessions, Any@5 | 461/470 (98.09%) | 462/470 (98.30%) | +0.21 pp | 1 / 0 |
+| Top 5 raw turns, all gold source sessions | 372/470 (79.15%) | 390/470 (82.98%) | +3.83 pp | 29 / 11 |
+| Top 5 raw turns, all exact evidence turns (`has_answer=true`) | 302/470 (64.26%) | 345/470 (73.40%) | +9.15 pp | 57 / 14 |
+
+Deltas use unrounded counts. Full-pipeline local search took 12.33 s median (22.22 s p95), excluding indexing. In the 491 replays with first-pass timing available, the increment from the fusion checkpoint to the reranked order was 7.10 s median; this is a stage measurement, not end-to-end off/on latency. Replay reproduced the archived Top 20 order on 490/500 questions. Excluding the nine planner fallbacks, distinct-session All@5 was 422 → 427 of 461, and exact evidence-turn All@5 was 293 → 337 of 461.
 
 ### LoCoMo
 

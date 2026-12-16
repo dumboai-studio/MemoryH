@@ -77,13 +77,29 @@ Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (
 | 系统 | LongMemEval-S 版本 | 找齐全部 | 命中任一 |
 | :--- | :--- | ---: | ---: |
 | **MemoryH（M4 本地检索）** | 原版 | **93.19%** | **98.30%** |
+| **MemoryH（M4 本地检索）** | Cleaned | **93.19%** | **98.30%** |
 | [Palace](https://dev.to/icegaming/how-i-measure-coding-agent-memory-retrieval-including-where-it-fails-5dl3) | Cleaned | 90.0% | 98.7% |
 | [MemHouse](https://memhouse.org/docs/benchmarks/) | Cleaned | 91.7% | 99.1% |
-| [gbrain v0.60.806.0](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md#table-3-retrieval--470-q-strict-evidence-recall5) | 报告未注明 | 94.89% | 99.79% |
+| [gbrain v0.60.806.0](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md#table-3-retrieval--470-q-strict-evidence-recall5) | Cleaned | 94.89% | 99.79% |
 | [Grove](https://x-arc.ai/releases/grove/benchmark/grove-longmemeval-xarc.pdf?v=20261022#page=2) | Cleaned | 96.17% | 99.36% |
 | [Attemory (9B)](https://github.com/AttemorySystem/attemory/blob/main/benchmarks/LongMemEval.md#benchmark-results) | Cleaned | 96.38% | — |
 
-各项目均统计 470 道非拒答题，但数据版本、检索配置和硬件并不统一。这些是各项目公布的检索结果，不是同条件横测，也不是问答准确率。「—」表示来源未报告。
+Cleaned 各行均使用对应数据集的 470 道非拒答题，但检索配置与硬件并不统一。这些是各项目公布的检索结果，不是同条件横测，也不是问答准确率。「—」表示来源未报告。
+
+### LongMemEval-S Cleaned 检索与重排消融
+
+在 Apple M4（16 GiB）上使用[官方 Cleaned 数据](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/blob/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json)重新跑了 500 题本地检索，排除 30 道拒答题后计分。完整检索流程在前 5 个不同会话中找齐全部 **438/470（93.19%）**，命中任一 **462/470（98.30%）**；严格原句 All@5 为 **348/470（74.04%）**。本次 Cleaned 只测检索，未做作答或判分。
+
+配对复测在**同一批首轮候选**上比较 BM25＋向量的 RRF 融合排序和加入 Yuanbao 重排后的排序，不含后续追索和最终选取。每路最多取 128 条向量命中、32 条 BM25 命中。这是首轮排名消融，不是关闭重排后再跑完整流程。
+
+| 检索口径 | 仅融合 | 加 Yuanbao | 差值 | 改善 / 退步 |
+| :--- | ---: | ---: | ---: | ---: |
+| 前 5 个不同会话，找齐全部 | 430/470（91.49%） | 435/470（92.55%） | +1.06 个百分点 | 6 / 1 |
+| 前 5 个不同会话，命中任一 | 461/470（98.09%） | 462/470（98.30%） | +0.21 个百分点 | 1 / 0 |
+| 前 5 条原始发言，找齐标注来源会话 | 372/470（79.15%） | 390/470（82.98%） | +3.83 个百分点 | 29 / 11 |
+| 前 5 条原始发言，找齐标注原句（`has_answer=true`） | 302/470（64.26%） | 345/470（73.40%） | +9.15 个百分点 | 57 / 14 |
+
+差值按未舍入的题数计算。完整本地检索耗时中位数为 12.33 秒（P95 22.22 秒），不含建索引。491 题有首轮阶段计时：融合排序到重排顺序的耗时增量中位数为 7.10 秒，不是端到端开关重排的延迟差。配对复测复现了 490/500 题的归档 Top 20 顺序。排除 9 道查询规划回退题后，会话 All@5 从 422/461 到 427/461，严格原句 All@5 从 293/461 到 337/461。
 
 ### LoCoMo
 
