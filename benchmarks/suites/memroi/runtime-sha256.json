@@ -1,0 +1,12 @@
+{
+  "locomo_runner (original instrumented worker)": "e4a2e5e2a9bf015a2c5bf4422c1f5cdeab8f6cfb5c6efeff63389fd9a7eecb57",
+  "target/memoryh-models/qwen/tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+  "target/memoryh-models/splitter/Qwen3.5-2B-Q4_K_M.gguf": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+  "target/memoryh-models/yuanbao/tokenizer.json": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506",
+  "target/qwen-ggml-q8/memoryh-ggml": "950b7807f7dd0c40e273989c04988b0e6a683f4f84f2502472fb14fa7267c9e3",
+  "target/qwen-ggml-q8/memoryh-ggml-static-v1": "2bc05bc1ca33cda7c6ae1a196fc47d749e9999aa24addf1c6eb93c75f6898282",
+  "target/qwen-ggml-q8/qwen-embedding.gguf": "fa35c311664cb9cce4b90aa5815d392c9465c61172f7c06377887766573989f0",
+  "target/qwen-ggml-q8/yuanbao.gguf": "c5c027ee712c6b28c79f111b6918b1a12050b77bd2437fe0979a2a86a0fbc6db",
+  "target/scann-eval/deps/build/libscann_core.dylib": "604126943b81de7c198a9578f5f36981c8649ce9cd03b25a6417316de8474b0b",
+  "target/scann-eval/deps/llama/llama-server": "efc5ce8b125ba4aecb4e18381a916fd4ccbac944ec45319403a0c5f7d77605e2"
+}

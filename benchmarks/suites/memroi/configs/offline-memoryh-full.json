@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "name": "offline-memoryh-full",
+  "out_dir": "out",
+  "corpus": "data/memory-lifecycle-2026-11-22/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22/rubric.json",
+  "mode": "offline",
+  "provider": "recording_mock",
+  "allow_live": false,
+  "arms": [
+    "memoryh_store"
+  ],
+  "workers": 1,
+  "budget_cap_usd": 0.0
+}

@@ -1,0 +1,405 @@
+diff --git a/harness/memoryh_engine_cached.py b/harness/memoryh_engine_cached.py
+new file mode 100644
+index 0000000..a4eff6b
+--- /dev/null
++++ b/harness/memoryh_engine_cached.py
+@@ -0,0 +1,42 @@
++"""Read the audited, paired local Engine evidence. Never retrieves from the rubric."""
++from functools import lru_cache
++import hashlib
++import json
++from pathlib import Path
++from harness.session_action_baselines import MemoryContext, compact_json, token_count
++
++SOURCE = Path(__file__).resolve().parents[1] / "out/memoryh-engine-paired-retrieval/paired.jsonl"
++
++def digest(value):
++    return hashlib.sha256(compact_json(value).encode()).hexdigest()
++
++@lru_cache(maxsize=1)
++def evidence():
++    with SOURCE.open() as f:
++        rows = [json.loads(line) for line in f]
++    by_id = {r["probe_id"]: r for r in rows}
++    if len(rows) != len(by_id) or len(rows) != 24:
++        raise ValueError("expected 24 unique frozen Engine probe contexts")
++    return by_id
++
++def recall_engine(job, query, arm, *, top_k, budget):
++    if (top_k, budget) != (8,4096):
++        raise ValueError("frozen Engine contexts were prepared for top_k=8, budget=4096")
++    variant = {"memoryh_engine_rrf":"rrf", "memoryh_engine_rerank":"fixed"}[arm]
++    row = evidence()[job["probe_id"]]
++    fingerprints = [digest(dict(m)) for m in job["messages"]]
++    if row["prefix_hash"] != digest(fingerprints) or row["query_hash"] != digest(query):
++        raise ValueError("Engine context does not match the evaluation checkpoint or query")
++    result = row[variant]
++    if result is None or row["fallback"]:
++        raise ValueError("paired first-stage Engine comparison is unavailable for this probe")
++    chunks = result["chunks"]
++    text = "\n\n".join(chunks)
++    n = token_count(text)
++    if n > budget:
++        raise ValueError("frozen context exceeds the declared injection budget")
++    return MemoryContext(text=text,chunks=chunks,tokens=n,item_count=len(chunks),
++                         omitted_count=result["omitted"],
++                         diagnostics={"backend":arm,"candidate_count":row["candidates"],
++                                      "source_indices":result["selected"],
++                                      "source_prefix_hash":row["prefix_hash"]})
+diff --git a/harness/memoryh_store_backend.py b/harness/memoryh_store_backend.py
+new file mode 100644
+index 0000000..1b0f091
+--- /dev/null
++++ b/harness/memoryh_store_backend.py
+@@ -0,0 +1,136 @@
++"""Local prototype: per-probe lexical replay arm using MemoryH's MCP Store."""
++import contextlib
++import hashlib
++import json
++import os
++from pathlib import Path
++import select
++import subprocess
++import tempfile
++
++from harness.session_action_baselines import MemoryContext, compact_json, iso_utc, pack_complete_context, token_count
++
++
++def _body(message):
++    body = str(message.get("content") or "").strip()
++    if body:
++        return body
++    pieces = []
++    for call in message.get("tool_calls") or []:
++        if not isinstance(call, dict):
++            continue
++        fn = call.get("function") or {}
++        name, args = fn.get("name"), fn.get("arguments")
++        if name:
++            pieces.append(f"{name}({args if isinstance(args, str) else compact_json(args)})")
++    return " ".join(pieces)
++
++
++def recall_memoryh(messages, query, *, top_k, budget, family_dir=None):
++    binary = Path(os.environ["MEMROI_MEMORYH_BIN"]).resolve(strict=True)
++    if family_dir is not None:
++        family_dir = Path(family_dir).resolve()
++        family_dir.mkdir(parents=True, exist_ok=True)
++        checkpoint = family_dir / "checkpoint.json"
++        fingerprints = [
++            hashlib.sha256(compact_json(dict(message)).encode()).hexdigest()
++            for message in messages
++        ]
++        prior = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
++        if fingerprints[:len(prior)] != prior:
++            raise ValueError("MemROI checkpoint is shorter or diverges from the indexed prefix")
++        directory = contextlib.nullcontext(str(family_dir))
++    else:
++        directory = tempfile.TemporaryDirectory(prefix="memroi-memoryh-")
++        prior = []
++    with directory as d:
++        env = {"PATH": "/usr/bin:/bin", "HOME": d, "TMPDIR": d}
++        with subprocess.Popen(
++            [str(binary), "--dir", str(Path(d) / "store")],
++            cwd=d, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++            stderr=subprocess.DEVNULL,
++        ) as child:
++            seq = 0
++
++            def rpc(method, params=None, notify=False):
++                nonlocal seq
++                seq += 1
++                request = {"jsonrpc": "2.0", "method": method, "params": params or {}}
++                if not notify:
++                    request["id"] = seq
++                child.stdin.write((json.dumps(request) + "\n").encode())
++                child.stdin.flush()
++                if notify:
++                    return None
++                if not select.select([child.stdout], [], [], 8)[0]:
++                    raise TimeoutError("MemoryH MCP response timed out")
++                response = json.loads(child.stdout.readline())
++                if response.get("id") != seq or "error" in response:
++                    raise RuntimeError(f"MemoryH MCP RPC failed: {response}")
++                return response["result"]
++
++            def tool(name, **args):
++                result = rpc("tools/call", {"name": name, "arguments": args})
++                if result.get("isError"):
++                    raise RuntimeError(f"MemoryH MCP tool {name}: {result}")
++                return result["structuredContent"]
++
++            lookup = {}
++            try:
++                rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
++                                   "clientInfo": {"name": "MemROI-prototype", "version": "1"}})
++                rpc("notifications/initialized", notify=True)
++                for index, message in enumerate(messages):
++                    body = _body(message)
++                    if not body:
++                        continue
++                    stamp = message.get("timestamp")
++                    when = iso_utc(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else ""
++                    key = f"event.{index}"
++                    if index >= len(prior):
++                        if family_dir is None:
++                            tool("memory_put", key=key, body=body)
++                        else:
++                            existing = tool("memory_get", key=key)
++                            if existing["found"]:
++                                assert existing["record"]["body"] == body
++                            else:
++                                tool("memory_put", key=key, body=body)
++                    lookup[key] = (index, when, body)
++                if family_dir is not None:
++                    # A stale store may contain a suffix whose checkpoint was never committed.
++                    audit = tool("memory_audit")
++                    if audit["revision"] != len(lookup):
++                        raise ValueError("Store contains records outside the benchmark prefix")
++                    pending = checkpoint.with_suffix(".tmp")
++                    pending.write_text(json.dumps(fingerprints))
++                    pending.replace(checkpoint)
++                rows = [lookup[hit["key"]] for hit in tool(
++                    "memory_search", query=query, top_k=min(top_k, 50)
++                )["records"]]
++            finally:
++                child.stdin.close()
++                try:
++                    child.wait(timeout=5)
++                except subprocess.TimeoutExpired:
++                    child.kill()
++                    raise
++            if child.returncode != 0:
++                raise RuntimeError(f"MemoryH MCP exited {child.returncode}")
++
++    def chunk(index, row):
++        seq_no, when, body = row
++        return f"M{index} [#{seq_no}{' ' + when if when else ''}]: {body}"
++
++    ranked = [chunk(index, row) for index, row in enumerate(rows, 1)]
++    _, _, truncated, omitted, selected = pack_complete_context(ranked, budget, min_items=0)
++    displayed = sorted(rows[index] for index in selected)
++    chunks = [chunk(index, row) for index, row in enumerate(displayed, 1)]
++    text = "\n\n".join(chunks)
++    return MemoryContext(
++        text=text, chunks=chunks, tokens=token_count(text), item_count=len(chunks),
++        omitted_count=omitted,
++        diagnostics={"backend": "memoryh_store", "ingest_mode": "family_prefix_delta" if family_dir else "prefix_replay_per_probe",
++                     "indexed_message_count": len(lookup), "new_source_events": len(messages)-len(prior), "returned_count": len(rows),
++                     "selected_indices": selected, "truncated": truncated},
++    )
+diff --git a/harness/metering_proxy.py b/harness/metering_proxy.py
+index fa8e53c..e27e39a 100644
+--- a/harness/metering_proxy.py
++++ b/harness/metering_proxy.py
+@@ -390,6 +390,7 @@ class MeteringProxy:
+         # answers 404 on /embeddings instead of forwarding. ReMe shard
+         # proxies always pass a real local embedding upstream.
+         self._upstream_llm = upstream_llm_base_url.rstrip("/")
++        self._sol_reasoning_by_call: dict[str, list] = {}
+         self._upstream_embedding = (
+             upstream_embedding_base_url.rstrip("/")
+             if upstream_embedding_base_url
+@@ -800,9 +801,17 @@ class MeteringProxy:
+                 )
+             attempt_timeout_s = min(attempt_timeout_s, remaining_s)
+ 
++        use_responses = False
+         upstream_headers = {"Content-Type": "application/json"}
+         if kind == "llm":
+             upstream_url = f"{self._upstream_llm}/chat/completions"
++            use_responses = self._upstream_llm == "https://api.openai.com/v1" and request_body.get("model") == "gpt-6.2-sol"
++            if use_responses:
++                from . import openai_sol_responses
++                upstream_url = f"{self._upstream_llm}/responses"
++                with self._lock:
++                    outgoing = openai_sol_responses.request(request_body, self._sol_reasoning_by_call)
++                raw = json.dumps(outgoing, ensure_ascii=False).encode("utf-8")
+             upstream_headers["Authorization"] = f"Bearer {self._llm_api_key}"
+         elif kind == "rerank":
+             assert self._upstream_rerank is not None
+@@ -827,6 +836,12 @@ class MeteringProxy:
+                 status = int(response.status)
+                 content_type = response.headers.get("Content-Type") or content_type
+                 response_body = response.read()
++                if use_responses and status == 200:
++                    with self._lock:
++                        converted = openai_sol_responses.completion(
++                            json.loads(response_body), self._sol_reasoning_by_call
++                        )
++                    response_body = json.dumps(converted, ensure_ascii=False).encode("utf-8")
+         except urllib.error.HTTPError as exc:
+             status = int(exc.code)
+             if exc.headers is not None:
+diff --git a/harness/openai_sol_responses.py b/harness/openai_sol_responses.py
+new file mode 100644
+index 0000000..21a7027
+--- /dev/null
++++ b/harness/openai_sol_responses.py
+@@ -0,0 +1,77 @@
++"""Translate the v9 chat-shaped wire to OpenAI Responses without storing it remotely."""
++from __future__ import annotations
++
++from typing import Any, Mapping
++
++
++def request(body: Mapping[str, Any], reasoning_by_call: Mapping[str, list]) -> dict:
++    source = list(body["messages"])
++    items: list[dict] = []
++    for msg in source:
++        role = msg["role"]
++        content = msg.get("content")
++        if role == "tool":
++            items.append({"type": "function_call_output",
++                          "call_id": msg["tool_call_id"], "output": content or ""})
++            continue
++        if content is not None:
++            items.append({"role": role, "content": content})
++        seen = set()
++        for call in msg.get("tool_calls") or []:
++            for rs in reasoning_by_call.get(call["id"], []):
++                rid = rs.get("id")
++                if rid not in seen:
++                    items.append(rs)
++                    seen.add(rid)
++            fn = call["function"]
++            items.append({"type":"function_call", "call_id":call["id"],
++                          "name":fn["name"], "arguments":fn["arguments"]})
++    output_limit = body.get("max_completion_tokens") or body.get("max_tokens") or 4096
++    result = {
++        "model": body["model"], "input": items, "store": False,
++        "include": ["reasoning.encrypted_content"], "max_output_tokens": max(16, int(output_limit)),
++        "reasoning": {"effort": body.get("reasoning_effort") or "low"},
++    }
++    if body.get("tools"):
++        result["tools"] = [{"type": "function", **entry["function"], "strict": False}
++                           for entry in body["tools"]]
++        result["tool_choice"] = "auto"
++        result["parallel_tool_calls"] = False
++    if body.get("prompt_cache_key"):
++        result["prompt_cache_key"] = body["prompt_cache_key"]
++    return result
++
++
++def completion(result: Mapping[str, Any], reasoning_by_call: dict) -> dict:
++    calls = []
++    rationale = []
++    text = []
++    for item in result.get("output") or []:
++        typ = item.get("type")
++        if typ == "reasoning":
++            if item.get("encrypted_content"):
++                rationale.append(item)
++        elif typ == "function_call":
++            call_id = item["call_id"]
++            if rationale:
++                reasoning_by_call[call_id] = list(rationale)
++            calls.append({"id": call_id, "type": "function",
++                          "function":{"name":item["name"],"arguments":item["arguments"]}})
++        elif typ == "message":
++            text.extend(part["text"] for part in item.get("content") or []
++                        if part.get("type") == "output_text")
++    message: dict = {"role": "assistant", "content": "".join(text) or None}
++    if calls:
++        message["tool_calls"] = calls
++    status = result.get("status")
++    reason = "length" if status == "incomplete" else "tool_calls" if calls else "stop"
++    usage = result.get("usage") or {}
++    return {
++        "model": result.get("model"),
++        "choices": [{"index": 0, "finish_reason": reason, "message": message}],
++        "usage": {"prompt_tokens": usage.get("input_tokens", 0),
++                  "completion_tokens": usage.get("output_tokens", 0),
++                  "prompt_tokens_details": usage.get("input_tokens_details") or {},
++                  "completion_tokens_details": usage.get("output_tokens_details") or {},
++                  "total_tokens": usage.get("total_tokens", 0)},
++    }
+diff --git a/harness/session_action_providers.py b/harness/session_action_providers.py
+index 6503cb2..d7accc4 100644
+--- a/harness/session_action_providers.py
++++ b/harness/session_action_providers.py
+@@ -832,6 +832,11 @@ class OpenAICompatibleChatProvider:
+                 self.max_output_tokens if max_tokens is None else int(max_tokens)
+             ),
+         }
++        # OpenAI's reasoning endpoint uses a completion-token limit and its
++        # default sampler. Keep other compatible providers' payload unchanged.
++        if self.base_url == "https://api.openai.com/v1" and payload["model"] == "gpt-6.2-sol":
++            payload["max_completion_tokens"] = payload.pop("max_tokens")
++            payload.pop("temperature")
+         # tools=None is the judge (no-tools) path: tools/tool_choice are
+         # omitted entirely.  The agent path passes its tool list and keeps
+         # the previous byte-identical payload shape.
+diff --git a/tools/run_session_baselines.py b/tools/run_session_baselines.py
+index 4171534..e737ad7 100644
+--- a/tools/run_session_baselines.py
++++ b/tools/run_session_baselines.py
+@@ -22,6 +22,8 @@ import uuid
+ from collections.abc import Sequence
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+ from pathlib import Path
++import hashlib
++import tempfile
+ from typing import Any, Mapping
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -215,7 +217,13 @@ from harness.session_action_judge import (  # noqa: E402
+     make_live_semantic_judge,
+ )
+ 
++from harness.memoryh_store_backend import recall_memoryh  # noqa: E402
++from harness.memoryh_engine_cached import recall_engine  # noqa: E402
++
+ VALID_ARMS = (
++    "memoryh_store",
++    "memoryh_engine_rrf",
++    "memoryh_engine_rerank",
+     "no_memory",
+     "raw_history",
+     "sqlite_fts5",
+@@ -5243,6 +5251,8 @@ def run_arm(
+             proxy_limiter=proxy_limiter,
+             gateway=gateway,
+         )
++    if arm == "memoryh_store" and _workers_of(config) > 1:
++        raise SessionActionError("MemoryH local prototype requires workers=1 to preserve per-family order")
+     if _workers_of(config) > 1:
+         return _run_arm_parallel(
+             config,
+@@ -5273,6 +5283,7 @@ def run_arm(
+     calls: list[dict[str, Any]] = []
+     hooks_registry = config.get("_hooks_registry")
+     arm_memory_stats: list[dict[str, Any]] = []
++    family_root = tempfile.TemporaryDirectory(prefix="memroi-memoryh-families-") if arm == "memoryh_store" else None
+     try:
+         for job in jobs:
+             query = retrieval_query(job["task"])
+@@ -5293,6 +5304,14 @@ def run_arm(
+                         job["events"],
+                         context_budget_tokens=config["context_budget_tokens"],
+                     ).recall(query)
++                elif arm in ("memoryh_engine_rrf", "memoryh_engine_rerank"):
++                    memory = recall_engine(job, query, arm, top_k=config["top_k"], budget=config["memory_injection_budget_tokens"])
++                elif arm == "memoryh_store":
++                    memory = recall_memoryh(
++                        job["messages"], query, top_k=config["top_k"],
++                        budget=config["memory_injection_budget_tokens"],
++                        family_dir=Path(family_root.name) / hashlib.sha256(str(job["scenario_id"]).encode()).hexdigest(),
++                    )
+                 else:
+                     backend = FTS5Backend(
+                         job["messages"],
+@@ -5644,6 +5663,13 @@ def _run_arm_parallel(
+                     job["events"],
+                     context_budget_tokens=config["context_budget_tokens"],
+                 ).recall(query)
++            elif arm in ("memoryh_engine_rrf", "memoryh_engine_rerank"):
++                memory = recall_engine(job, query, arm, top_k=config["top_k"], budget=config["memory_injection_budget_tokens"])
++            elif arm == "memoryh_store":
++                memory = recall_memoryh(
++                    job["messages"], query, top_k=config["top_k"],
++                    budget=config["memory_injection_budget_tokens"],
++                )
+             else:
+                 backend = FTS5Backend(
+                     job["messages"],

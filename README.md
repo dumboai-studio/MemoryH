@@ -100,6 +100,12 @@ The paired replay compared BM25 + vector reciprocal-rank fusion (RRF) with Yuanb
 
 Deltas use unrounded counts. Full-pipeline local search took 12.33 s median (22.22 s p95), excluding indexing. In the 491 replays with first-pass timing available, the increment from the fusion checkpoint to the reranked order was 7.10 s median; this is a stage measurement, not end-to-end off/on latency. Replay reproduced the archived Top 20 order on 490/500 questions. Excluding the nine planner fallbacks, distinct-session All@5 was 422 → 427 of 461, and exact evidence-turn All@5 was 293 → 337 of 461.
 
+### MemROI v9
+
+**Yuanbao reranking raised MemoryH from 82/110 (74.55%) to 98/110 (89.09%)**, adding 16 correct fields across 24 probes (+14.55 points). Both arms shared the first-stage BM25 + Qwen embedding candidate pool, the eight-record / 4,096-token cap, and GPT-6.2 Sol low for cloud answering and judging. Literal-only scores were 74/110 → 89/110. The separate keyword-only Store baseline scored 72/110 (65.45%).
+
+For context, the [published MemROI snapshot](https://huggingface.co/datasets/memroi/memroi-benchmark/resolve/v9-season1/leaderboard/leaderboard.csv) shows Hindsight at 81.45% and Mem0 OSS at 62.00%; it uses a different answer/judge model configuration and averages five repeats, so our single local-retrieval run is **not a head-to-head ranking**. See the [scripts, setup and comparison notes](benchmarks/suites/memroi/README.md).
+
 ### LoCoMo
 
 Evaluated across **1,540 questions** in 10 English conversations (excluding adversarial questions), with each conversation indexed independently on an **Apple M5 Max (128 GiB)**. Following the [Mem0 LoCoMo prompts and scoring rules](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py) with up to 200 retrieved memories per question, the reader averaged **9,263** input tokens.

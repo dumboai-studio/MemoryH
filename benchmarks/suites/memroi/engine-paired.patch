@@ -1,0 +1,228 @@
+diff --git a/examples/locomo_runner.rs b/examples/locomo_runner.rs
+index 041ab37..7fc7089 100644
+--- a/examples/locomo_runner.rs
++++ b/examples/locomo_runner.rs
+@@ -108,13 +108,17 @@ fn handle(
+                 question_date: Some(session_date(&date).ok_or("invalid question date")?),
+                 ..Default::default()
+             };
+-            let profile = store.retrieve_with_options(
++            let started = std::time::Instant::now();
++            let mut profile = store.retrieve_with_options(
+                 &question,
+                 Some(top_k.unwrap_or(200)),
+                 &context,
+                 evidence_mode,
+             )?;
++            let product_ms = started.elapsed().as_secs_f64()*1000.;
++            store.complete_direct_scores(&mut profile)?;
+             let mut timings = json!({
++                "product_ms":product_ms, "paired":profile.paired, "product_order":profile.ranked_ids,
+                 "candidates":profile.candidate_count, "gate_ms": profile.gate_time.as_secs_f64()*1000.,
+                 "variants":profile.variants.len(),
+                 "intent":format!("{:?}",profile.intent),
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index 77dd8fd..556114a 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -11,6 +11,7 @@ mod hop;
+ mod inventory;
+ pub mod llm;
+ mod models;
++mod paired;
+ mod probe;
+ mod ranking;
+ mod rerank;
+@@ -72,6 +73,8 @@ pub enum EvidenceMode {
+ 
+ #[derive(Default)]
+ pub struct SearchProfile {
++    pub paired: serde_json::Value,
++    unscored: paired::Unscored,
+     pub evidence_mode: EvidenceMode,
+     /// Last fully processed source revision in the pinned v2 sidecar.
+     pub distilled_through_revision: u64,
+diff --git a/src/engine/paired.rs b/src/engine/paired.rs
+new file mode 100644
+index 0000000..5927043
+--- /dev/null
++++ b/src/engine/paired.rs
+@@ -0,0 +1,57 @@
++//! Diagnostic only. Observe the first pass before inventory, hops or delivery.
++//! The fixed universe is the union of original vector and BM25 hits, across all
++//! first-pass lanes. Neighbours may supply normal passage context but never slots.
++use super::*;
++use serde_json::{Value, json};
++
++#[derive(Default)]
++pub(super) struct Unscored {
++    pub query: String,
++    pub keywords: Vec<String>,
++    pub passages: Vec<(String, String)>,
++}
++
++pub(super) fn raw_order(ids: &[String], lanes: &[VariantRecall]) -> (Vec<usize>, Vec<f64>) {
++    let weights = fusion_scores(ids, lanes);
++    let mut order = fusion_order(ids, lanes);
++    order.retain(|&i| weights[i] > 0.0);
++    (order, weights)
++}
++
++pub(super) fn ids(order: &[usize], keys: &[String]) -> Vec<String> {
++    order.iter().map(|&i| keys[i].clone()).collect()
++}
++
++pub(super) fn lanes(lanes: &[VariantRecall]) -> Value {
++    let list = |hits: &[RecallHit]| hits.iter().map(|h| (&h.id).clone()).collect::<Vec<_>>();
++    json!(lanes.iter().map(|l| json!({"vector":list(&l.vector), "keyword":list(&l.keyword)})).collect::<Vec<_>>())
++}
++
++impl MemoryEngine {
++    // Separate diagnostic after product timing and retrieval have finished.
++    // Share only the weights. Do not write to the product memo or token cache.
++    pub fn complete_direct_scores(&self, profile: &mut SearchProfile) -> Result<()> {
++        // This is still foreground GPU work. Avoid launching a derived-view
++        // job in the temporary store between retrieval and its immediate close.
++        let _foreground = self.models.foreground();
++        let unscored = std::mem::take(&mut profile.unscored);
++        let mut stats = ScoreStats::default();
++        let pairs = (0..unscored.passages.len())
++            .map(|i| (unscored.query.as_str(), i)).collect::<Vec<_>>();
++        let mut scores = Vec::new();
++        // Keep individual GPU calls within the production maximum wave.
++        let mut memo = scorer::ScoreMemo::default();
++        for wave in pairs.chunks(64) {
++            scores.extend(self.models.reranker.score_timed(
++                wave, |i| &unscored.passages[i].1, None, &unscored.keywords,
++                &mut stats, &mut memo,
++            )?);
++        }
++        let extra: BTreeMap<_,_> = unscored.passages.iter().map(|(id,_)|id).zip(scores).collect();
++        profile.paired["extra_scores"] = json!(extra);
++        profile.paired["extra_pairs"] = json!(stats.pairs);
++        profile.paired["extra_windows"] = json!(stats.extra_windows);
++        profile.paired["extra_model_ms"] = json!(stats.elapsed.as_secs_f64()*1000.);
++        Ok(())
++    }
++}
+diff --git a/src/engine/probe.rs b/src/engine/probe.rs
+index c4644b5..4a63007 100644
+--- a/src/engine/probe.rs
++++ b/src/engine/probe.rs
+@@ -197,6 +197,23 @@ pub(super) fn planner_fallback(
+         .zip(scores)
+         .map(|(r, s)| (r.memory.id.clone(), s))
+         .collect();
++    // A planner failure uses the actual fallback order and scorer, not an
++    // invented first-pass variant. Keep fallback counts visible to the analyst.
++    let turns = evidence::turn_map(&records);
++    profile.unscored = paired::Unscored {
++        query:read.context.query(question), keywords:Vec::new(),
++        passages:records.iter().filter(|r|!scores.contains_key(&r.memory.id))
++            .map(|r|(r.memory.id.clone(),evidence::passage(read.context,r,&evidence::neighbors(r,false,&turns)))).collect()
++    };
++    let ids = records.iter().map(|r|r.memory.id.clone()).collect::<Vec<_>>();
++    profile.paired = serde_json::json!({
++        "lanes":paired::lanes(&profile.recall_lanes),"fusion":ids,"admission":ids,
++        "rrf_scores":fusion_scores(&ids,&profile.recall_lanes), "direct":scores,"aspects":[],
++        "initial_limit":limit,"ceiling":limit,"aspect_limit":engine.models.aspect_limit,
++        "max_hops":engine.models.max_hops, "first_direct_count":scores.len(),
++        "first_aspect_counts":[], "first_pairs":scoring.pairs, "first_model_ms":scoring.elapsed.as_secs_f64()*1000.,
++        "fusion_ms":null, "fixed_ms":null, "planner_fallback":true
++    });
+     // A stable sort preserves reciprocal-rank fusion for ties and unscored rows.
+     let mut records = records;
+     records.sort_by(|a, b| {
+@@ -214,6 +231,9 @@ pub(super) fn planner_fallback(
+     profile.model_scoring = scoring.elapsed;
+     profile.rerank = start.elapsed();
+     profile.ranked_ids = records.iter().map(|r| r.memory.id.clone()).collect();
++    for key in ["fixed","before_hops","after_hops"] {
++        profile.paired[key] = serde_json::json!(profile.ranked_ids);
++    }
+     records.truncate(k);
+     let start = Instant::now();
+     profile.delivery_blocks = delivery::Delivery {
+diff --git a/src/engine/search/mod.rs b/src/engine/search/mod.rs
+index cf6b9ec..9f8d224 100644
+--- a/src/engine/search/mod.rs
++++ b/src/engine/search/mod.rs
+@@ -60,6 +60,7 @@ pub(super) fn run(
+     k: Option<usize>,
+     mode: EvidenceMode,
+ ) -> Result<SearchProfile> {
++    let pair_started = Instant::now();
+     let context = read.context;
+     let encode_whole = || {
+         let now = Instant::now();
+@@ -178,8 +179,10 @@ pub(super) fn run(
+     let mut candidates = search.recall(&vectors, probe)?;
+     drop(vectors);
+     let start = Instant::now();
+-    let mut ranking = search.rerank(&candidates)?;
++    let mut ranking = search.rerank(&candidates, pair_started)?;
++    search.profile.paired["before_hops"] = serde_json::json!(paired::ids(&ranking.order, &candidates.pool.ids));
+     let hop_retrieval = search.follow_up(&mut candidates, &mut ranking);
++    search.profile.paired["after_hops"] = serde_json::json!(paired::ids(&ranking.order, &candidates.pool.ids));
+     search.finish(candidates, ranking, start, hop_retrieval)
+ }
+ 
+diff --git a/src/engine/search/rerank.rs b/src/engine/search/rerank.rs
+index 6175848..76837ce 100644
+--- a/src/engine/search/rerank.rs
++++ b/src/engine/search/rerank.rs
+@@ -108,7 +108,7 @@ impl Search<'_> {
+         }
+     }
+ 
+-    pub(super) fn rerank(&mut self, candidates: &Candidates) -> Result<Ranking> {
++    pub(super) fn rerank(&mut self, candidates: &Candidates, pair_started: Instant) -> Result<Ranking> {
+         let Candidates {
+             records,
+             expansion,
+@@ -119,6 +119,10 @@ impl Search<'_> {
+         let context = self.read.context;
+         let plan = &self.plan;
+         let rerank_queries = self.rerank_queries;
++        let keys = &candidates.pool.ids;
++        let lanes = &candidates.pool.lanes;
++        let (raw, fusion) = paired::raw_order(keys, lanes);
++        let fusion_ms = pair_started.elapsed().as_secs_f64()*1000.;
+         let scopes = self.aspect_scopes(candidates);
+         let turns = evidence::turn_map(records);
+         // Independently phrased questions need an attributable winner: a turn cannot
+@@ -166,6 +170,34 @@ impl Search<'_> {
+             document,
+             document_keys.as_deref(),
+         )?;
++        // Observe actual adaptive waves. Keep full-pool indices for deterministic
++        // tie-breaking, and pass only the raw union to the existing order function.
++        let fixed = evidence::evidence_order(&direct, &aspects, raw.clone(), &fusion);
++        let fixed_ms = pair_started.elapsed().as_secs_f64()*1000.;
++        let raw_scores = |scores: &[f32]| raw.iter()
++            .filter(|&&i|scores[i].is_finite()).map(|&i|(&keys[i],scores[i]))
++            .collect::<BTreeMap<_,_>>();
++        self.profile.paired = serde_json::json!({
++            "lanes": paired::lanes(lanes),
++            "fusion": paired::ids(&raw,keys),
++            "rrf_scores": raw.iter().map(|&i|fusion[i]).collect::<Vec<_>>(),
++            "admission": paired::ids(&admission.coarse,keys),
++            "initial_limit":admission.limit, "ceiling":self.engine.models.main_budget.ceiling,
++            "aspect_limit":self.engine.models.aspect_limit, "max_hops":self.engine.models.max_hops,
++            "first_direct_count":self.profile.direct_pairs, "first_pairs":self.scoring.pairs,
++            "first_model_ms":self.scoring.elapsed.as_secs_f64()*1000.,
++            "first_aspect_counts":scopes.iter().map(Vec::len).collect::<Vec<_>>(),
++            "direct":raw_scores(&direct),
++            "aspects":aspects.iter().map(|a|raw_scores(a)).collect::<Vec<_>>(),
++            "fixed":paired::ids(&fixed,keys), "fusion_ms":fusion_ms,"fixed_ms":fixed_ms,
++            "planner_fallback":false
++        });
++        self.profile.unscored = paired::Unscored {
++            query: context.query(&self.plan.variants[0]),
++            keywords:self.plan.keywords.clone(),
++            passages:raw.iter().filter(|&&i| !direct[i].is_finite())
++                .map(|&i|(keys[i].clone(),document(i).to_owned())).collect()
++        };
+         let mut ranking = Ranking {
+             order: admission.coarse,
+             direct,

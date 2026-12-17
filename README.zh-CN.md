@@ -100,6 +100,12 @@ Cleaned 各行均使用对应数据集的 470 道非拒答题，但检索配置�
 
 差值按未舍入的题数计算。完整本地检索耗时中位数为 12.33 秒（P95 22.22 秒），不含建索引。491 题有首轮阶段计时：融合排序到重排顺序的耗时增量中位数为 7.10 秒，不是端到端开关重排的延迟差。配对复测复现了 490/500 题的归档 Top 20 顺序。排除 9 道查询规划回退题后，会话 All@5 从 422/461 到 427/461，严格原句 All@5 从 293/461 到 337/461。
 
+### MemROI v9
+
+**加入 Yuanbao 重排后，MemoryH 从 82/110（74.55%）升至 98/110（89.09%）**。24 道探针净多答对 16 个字段（+14.55 个百分点），只按字面匹配则从 74/110 升至 89/110。两组都用本地 BM25 + Qwen embedding 召回，保持首轮候选池、至多 8 条记录 / 4,096 token 的注入上限，以及 GPT-6.2 Sol low 云端作答和判分一致。独立的纯关键词 Store 基线为 72/110（65.45%）。
+
+[MemROI 公开榜单](https://huggingface.co/datasets/memroi/memroi-benchmark/resolve/v9-season1/leaderboard/leaderboard.csv)的 Hindsight 为 81.45%、Mem0 OSS 为 62.00%；榜单采用不同的作答及判分模型配置并取 5 轮均值。MemoryH 这轮是单次自测，**不能当作同配置排名**。[复现脚本、运行说明与对比口径](benchmarks/suites/memroi/README.md)。
+
 ### LoCoMo
 
 在 10 组英文对话共 **1,540 题**（排除对抗题）上为每组对话独立建库并在 **Apple M5 Max（128 GiB）** 上评测，沿用 [Mem0 的 LoCoMo 提示词与评分规则](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py)，每题最多检索 200 条记忆，作答平均输入 **9,263** tokens。

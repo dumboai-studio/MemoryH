@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "name": "memoryh-engine-rerank-offline",
+  "out_dir": "out",
+  "corpus": "data/memory-lifecycle-2026-11-22/corpus.json",
+  "sessions": "data/memory-lifecycle-2026-11-22/sessions.json",
+  "rubric": "data/memory-lifecycle-2026-11-22/rubric.json",
+  "mode": "offline",
+  "provider": "recording_mock",
+  "allow_live": false,
+  "arms": [
+    "memoryh_engine_rerank"
+  ],
+  "workers": 1,
+  "budget_cap_usd": 0.0,
+  "reasoning_effort": "low",
+  "agent_reasoning_effort": "low",
+  "judge_enabled": false,
+  "judge_model": "gpt-6.2-sol",
+  "judge_allow_same_model": true,
+  "judge_reasoning_effort": "low",
+  "judge_max_output_tokens": 4096,
+  "input_rate_usd_per_million": 2.0,
+  "cached_input_rate_usd_per_million": 0.1,
+  "output_rate_usd_per_million": 10.0,
+  "max_output_tokens": 4096,
+  "max_actions": 12,
+  "context_budget_tokens": 1000000,
+  "memory_injection_budget_tokens": 4096,
+  "top_k": 8,
+  "repeats": 1,
+  "language": "en"
+}
