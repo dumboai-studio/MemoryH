@@ -1,0 +1,87 @@
+name: Release MCP Store
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/release_*'
+  push:
+    tags:
+      - 'v*-preview.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and smoke test (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-arm64
+            architecture: arm64
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+            architecture: x86_64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build MCP Store
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          test "$(uname -m)" = "$ARCHITECTURE"
+          rustup toolchain install 1.93.1 --profile minimal
+          cargo +1.93.1 build --locked --release --no-default-features --features mcp --bin memoryh-mcp
+      - name: Verify dependencies and package
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: bash scripts/release_mcp_store.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: memoryh-mcp-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: memoryh-mcp-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify and publish public prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for platform in macos-arm64 linux-x86_64; do
+            package="memoryh-mcp-$TAG-$platform.tar.gz"
+            sha256sum -c "$package.sha256"
+          done
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          cd ..
+          sed -e "s/@REVISION@/$REVISION/g" scripts/release_mcp_store_notes.md > release-notes.md
+          gh release create "$TAG" release-assets/*.tar.gz release-assets/*.sha256 \
+            --verify-tag --prerelease --latest=false \
+            --title "MemoryH MCP Store $TAG" --notes-file release-notes.md
