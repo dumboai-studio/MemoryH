@@ -102,9 +102,26 @@ Cleaned 各行均使用对应数据集的 470 道非拒答题，但检索配置�
 
 ### MemROI v9
 
-**加入 Yuanbao 重排后，MemoryH 从 82/110（74.55%）升至 98/110（89.09%）**。24 道探针净多答对 16 个字段（+14.55 个百分点），只按字面匹配则从 74/110 升至 89/110。两组都用本地 BM25 + Qwen embedding 召回，保持首轮候选池、至多 8 条记录 / 4,096 token 的注入上限，以及 GPT-6.2 Sol low 云端作答和判分一致。独立的纯关键词 Store 基线为 72/110（65.45%）。
+**MemoryH 自测** · 每组 24 题、110 个评分字段 · GPT-6.2 Sol（`low`）作答和判分
 
-[MemROI 公开榜单](https://huggingface.co/datasets/memroi/memroi-benchmark/resolve/v9-season1/leaderboard/leaderboard.csv)的 Hindsight 为 81.45%、Mem0 OSS 为 62.00%；榜单采用不同的作答及判分模型配置并取 5 轮均值。MemoryH 这轮是单次自测，**不能当作同配置排名**。[复现脚本、运行说明与对比口径](benchmarks/suites/memroi/README.md)。
+| MemoryH 配置 | 字面匹配正确 / 110 | 自动判分正确 / 110 | 自动判分准确率 |
+| :--- | ---: | ---: | ---: |
+| 纯关键词 Store | 68 | 72 | 65.45% |
+| BM25 + Qwen 向量召回，RRF 融合 | 74 | 82 | 74.55% |
+| **同一候选池 + Yuanbao 重排** | **89** | **98** | **89.09%** |
+
+两组混合检索共用同一批本地候选，注入上限均为 8 条记录 / 4,096 tokens。相比 RRF，加入重排后净多答对 **16 个字段（+14.55 个百分点）**。Store 是独立基线，不能用来单独衡量向量召回的贡献。[复现脚本与运行说明](benchmarks/suites/memroi/README.md)。
+
+**MemROI 官方榜单参考** · 同一套题 · `muse-ember-1.1` 配置 · 5 次平均
+
+| 系统 | 字面匹配平均正确 / 110 | 自动判分平均正确 / 110 | 自动判分准确率 |
+| :--- | ---: | ---: | ---: |
+| Claude-Mem | 95.4 | 107.0 | 97.27% |
+| LangMem | 92.4 | 103.2 | 93.82% |
+| Hindsight | 82.2 | 89.6 | 81.45% |
+| Mem0 OSS | 61.6 | 68.2 | 62.00% |
+
+来源：[官方 v9 Season 1 榜单快照](https://huggingface.co/datasets/memroi/memroi-benchmark/resolve/v9-season1/leaderboard/leaderboard.csv)。与 MemoryH 自测的模型、记忆配置和运行次数不同，只作对照，不作同配置排名。表中使用自动判分，不混用人工审计分数。
 
 ### LoCoMo
 

@@ -102,9 +102,26 @@ Deltas use unrounded counts. Full-pipeline local search took 12.33 s median (22.
 
 ### MemROI v9
 
-**Yuanbao reranking raised MemoryH from 82/110 (74.55%) to 98/110 (89.09%)**, adding 16 correct fields across 24 probes (+14.55 points). Both arms shared the first-stage BM25 + Qwen embedding candidate pool, the eight-record / 4,096-token cap, and GPT-6.2 Sol low for cloud answering and judging. Literal-only scores were 74/110 → 89/110. The separate keyword-only Store baseline scored 72/110 (65.45%).
+**MemoryH self-test** · 24 probes, 110 scored fields per run · GPT-6.2 Sol (`low`) for answering and judging
 
-For context, the [published MemROI snapshot](https://huggingface.co/datasets/memroi/memroi-benchmark/resolve/v9-season1/leaderboard/leaderboard.csv) shows Hindsight at 81.45% and Mem0 OSS at 62.00%; it uses a different answer/judge model configuration and averages five repeats, so our single local-retrieval run is **not a head-to-head ranking**. See the [scripts, setup and comparison notes](benchmarks/suites/memroi/README.md).
+| MemoryH configuration | Literal correct / 110 | Auto-judged correct / 110 | Auto-judged accuracy |
+| :--- | ---: | ---: | ---: |
+| Keyword-only Store | 68 | 72 | 65.45% |
+| BM25 + Qwen embeddings, RRF | 74 | 82 | 74.55% |
+| **Same candidate pool + Yuanbao reranking** | **89** | **98** | **89.09%** |
+
+Yuanbao reranking added **16 correct fields (+14.55 percentage points)** over RRF with the same local candidate pool and the same cap of eight records / 4,096 tokens. The Store row is a separate baseline, not an embedding-only ablation. See the [scripts and reproduction notes](benchmarks/suites/memroi/README.md).
+
+**Published MemROI results** · same probe set · `muse-ember-1.1` setup · mean of five runs
+
+| System | Mean literal correct / 110 | Mean auto-judged correct / 110 | Auto-judged accuracy |
+| :--- | ---: | ---: | ---: |
+| Claude-Mem | 95.4 | 107.0 | 97.27% |
+| LangMem | 92.4 | 103.2 | 93.82% |
+| Hindsight | 82.2 | 89.6 | 81.45% |
+| Mem0 OSS | 61.6 | 68.2 | 62.00% |
+
+Source: [official v9 Season 1 snapshot](https://huggingface.co/datasets/memroi/memroi-benchmark/resolve/v9-season1/leaderboard/leaderboard.csv). Different model, memory configuration, and repeat count: this is context, not a head-to-head ranking. The table uses automated scoring, not the separate manual audit.
 
 ### LoCoMo
 
