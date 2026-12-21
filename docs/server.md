@@ -37,14 +37,16 @@ reindexing. Store mode opens model-bound data read-only.
 
 ## Choose models locally
 
-The Engine accepts `--config FILE` or `MEMORYH_CONFIG`. Choose the embedding
-and reranking backends separately. MCP and REST clients use the same requests
-for every backend.
+The Engine reads `~/.memoryh/models.toml` at startup if it exists, regardless
+of the data directory selected by `--dir`. To use a different file, set
+`MEMORYH_CONFIG` or pass `--config FILE`. The command-line flag takes precedence.
+If no file is specified and the default file is absent, existing settings
+continue to apply. An invalid file or a missing explicit path stops startup.
 
 On an Apple Silicon Mac with `uv` installed, run `./memoryh-server setup mlx`
 once. It creates a private Python 3.12 environment under the model root, installs
 MLX and MLX-LM and verifies the original BF16 weights (about 2.2 GiB). Save
-this as `models.toml`.
+the following in `~/.memoryh/models.toml` (create `~/.memoryh` if needed).
 
 ```toml
 [embedding]
@@ -58,7 +60,7 @@ model = "Yuanbao-Search/Yuanbao-Reranker-0.6B"
 
 ```sh
 export MEMORYH_MCP_TOKEN="$(openssl rand -hex 32)"
-./memoryh-server --config models.toml --dir "$HOME/.memoryh-mlx" --http 127.0.0.1:8787
+./memoryh-server --dir "$HOME/.memoryh-mlx" --http 127.0.0.1:8787
 ```
 
 Both roles share one local child process managed by the Engine. Inference

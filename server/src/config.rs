@@ -166,7 +166,7 @@ impl Config {
         };
 
         #[cfg(feature = "engine")]
-        let config = config.or_else(|| env::var_os("MEMORYH_CONFIG").map(PathBuf::from));
+        let config = inference_config_path(config)?;
         #[cfg(feature = "engine")]
         let inference = config
             .as_deref()
@@ -226,6 +226,21 @@ impl Config {
     }
 }
 
+#[cfg(feature = "engine")]
+fn inference_config_path(cli: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    if let Some(path) = cli.or_else(|| env::var_os("MEMORYH_CONFIG").map(PathBuf::from)) {
+        return Ok(Some(path));
+    }
+    let Some(home) = env::home_dir().filter(|dir| dir.is_absolute()) else {
+        return Ok(None);
+    };
+    let path = home.join(".memoryh/models.toml");
+    let exists = path
+        .try_exists()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(exists.then_some(path))
+}
+
 fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     iter.next()
         .ok_or_else(|| format!("{flag} requires a value"))
@@ -262,6 +277,7 @@ Options:
     eprintln!(
         "\
   --config <FILE>        TOML inference settings (env: MEMORYH_CONFIG)
+                         Defaults to ~/.memoryh/models.toml if present.
   --encoder-dir <DIR>    Qwen embedding model directory (env: MEMORYH_ENCODER_DIR)
   --reranker-dir <DIR>   Yuanbao/MiniLM reranker directory (env: MEMORYH_RERANKER_DIR)
   --ort-lib <PATH>       ONNX Runtime shared library path (env: ONNX_RUNTIME_LIB)

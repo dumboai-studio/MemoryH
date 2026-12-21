@@ -34,7 +34,10 @@ fn command(dir: &Path) -> Command {
             cmd.env_remove(name);
         }
     }
-    cmd.arg("--dir").arg(dir).arg("--http");
+    cmd.env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .arg("--dir")
+        .arg(dir);
     cmd
 }
 
@@ -42,7 +45,7 @@ fn start(dir: &Path) -> Service {
     // Guard the process before reading stderr so a failed startup gets reaped too.
     let mut service = Service {
         child: command(dir)
-            .arg("127.0.0.1:0")
+            .args(["--http", "127.0.0.1:0"])
             .env("MEMORYH_MCP_TOKEN", "test-token")
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
@@ -130,7 +133,7 @@ fn http_checks_route_origin_auth_and_version_before_mutation() {
         ("127.0.0.1:0", ""),
     ] {
         let output = command(dir.path())
-            .arg(bind)
+            .args(["--http", bind])
             .env("MEMORYH_MCP_TOKEN", token)
             .output()
             .unwrap();
@@ -284,17 +287,34 @@ fn concurrent_clients_share_a_store_and_compare_versions_across_restart() {
 fn incomplete_model_configuration_is_never_silently_downgraded() {
     let dir = tempfile::tempdir().unwrap();
     for key in ["MEMORYH_ENCODER_DIR", "MEMORYH_RERANKER_DIR"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_memoryh-mcp"))
-            .env_remove("MEMORYH_ENCODER_DIR")
-            .env_remove("MEMORYH_RERANKER_DIR")
+        let output = command(dir.path())
             .env(key, dir.path())
-            .arg("--dir")
-            .arg(dir.path())
             .stdin(Stdio::null())
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{output:?}");
     }
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn model_config_precedence_is_cli_then_env_then_home() {
+    let home = tempfile::tempdir().unwrap();
+    let default = home.path().join(".memoryh/models.toml");
+    std::fs::create_dir(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, "[invalid]").unwrap();
+
+    // Malformed and missing files identify the selected path without loading models.
+    let check = |cmd: &mut Command, expected: &str| {
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    let mut cmd = command(home.path());
+    check(&mut cmd, &default.to_string_lossy());
+    check(cmd.env("MEMORYH_CONFIG", "from-env.toml"), "from-env.toml");
+    check(cmd.args(["--config", "from-cli.toml"]), "from-cli.toml");
 }
 
 #[cfg(unix)]
