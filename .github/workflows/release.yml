@@ -10,6 +10,10 @@ on:
       - 'scripts/prepare-mlx.sh'
       - 'scripts/model-weights.sha256'
       - 'native/mlx/**'
+      - 'node/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/agent/**'
       - 'src/engine/config.rs'
       - 'src/engine/mlx/**'
       - 'src/engine/mlx.*'
@@ -81,6 +85,13 @@ jobs:
           fi
           cargo +1.93.1 build --locked --release -p memoryh-server --features engine
           bash scripts/release_server.sh engine
+      - name: Test the embedded Node.js SDK
+        working-directory: node
+        env:
+          RUSTUP_TOOLCHAIN: 1.93.1
+        run: |
+          npm run build
+          npm test
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: memoryh-mcp-${{ matrix.platform }}

@@ -352,7 +352,9 @@ async fn stalled_bodies_keep_capacity_until_disconnect_or_write_timeout() {
 
     let (_dir, server) = super::tests::test_server(None);
     server
-        .backend
+        .memory
+        .store()
+        .unwrap()
         .apply(&[Mutation::Put(Memory {
             key: "large".into(),
             id: "large".into(),

@@ -1,5 +1,5 @@
 [workspace]
-members = ["server"]
+members = ["server", "node"]
 default-members = [".", "server"]
 resolver = "3"
 
@@ -17,13 +17,15 @@ description = "An embedded store and retrieval engine for versioned memories"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-engine = ["inference", "dep:toml", "dep:ring", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate", "dep:unicode-segmentation"]
+engine = ["agent", "inference", "dep:toml", "dep:ring", "dep:rayon", "dep:ureq", "dep:libloading", "dep:time", "dep:url", "dep:httpdate", "dep:unicode-segmentation"]
 inference = ["dep:ort", "dep:tokenizers"]
 # Keep the existing feature for consumers of the MCP migration APIs.
-mcp = ["dep:serde_json"]
+mcp = ["agent"]
+agent = ["dep:serde_json", "dep:base64"]
 python = ["dep:pyo3", "dep:pythonize"]
 
 [dependencies]
+base64 = { version = "0.23", optional = true }
 toml = { version = "0.9", optional = true, default-features = false, features = ["parse", "serde"] }
 sha2 = "0.10"
 crc32fast = "1.5"

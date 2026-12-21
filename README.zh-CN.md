@@ -4,7 +4,7 @@
 
 **像 SQLite 一样开箱即用的 AI Agent 嵌入式长记忆引擎 —— 原生 MVCC、可审计。**
 
-Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · 内置 MCP 服务 (`memoryh-mcp`)
+Rust Crate (`memoryh`) · Python 扩展 (`memoryh_store`) · [Node.js SDK](node/README.md) · 内置 MCP 服务 (`memoryh-mcp`)
 
 [English](README.md) · **简体中文**
 
@@ -299,6 +299,8 @@ bash scripts/build-scann.sh && uv run --script scripts/prepare-ggml.py
 
 Apple Silicon 可使用原生 MLX，与 Server [共用 models.toml](docs/server.md#use-the-same-models-in-an-sdk)。将准备 GGML 的步骤换成 `bash scripts/prepare-mlx.sh`，再用 `MemoryEngine.from_config("memoryh-demo")` 打开新库或使用相同 MLX 向量空间的已有库。
 
+[嵌入式 SDK](docs/server.md#use-the-same-models-in-an-sdk) 和 MCP 共用记忆写入与召回逻辑，无需启动 Server。Rust 启用 `agent` 或 `engine` 特性后可使用 `memoryh::agent::MemoryService`。Python 可直接调用 `MemoryEngine` 的 `remember`、`recall` 和 `list_memories`。
+
 ```python
 import os
 from memoryh_store import MemoryEngine
@@ -358,6 +360,22 @@ fn main() -> memoryh::Result<()> {
     println!("当前: {}", hits[0].memory.body);
     println!("历史: {}", store.get_by_id("coffee-v1")?.unwrap().memory.body);
     Ok(())
+}
+```
+
+### 4. Node.js (`memoryh-node`)
+
+在仓库根目录运行 `npm --prefix node run build` 构建 [Node.js 原生 SDK](node/README.md)。在 Node 进程内即可读写记忆。需要语义检索时，指定 `mode: "engine"` 并沿用已有的 `models.toml`。
+
+```js
+import { MemoryH } from './node/index.js'
+
+const db = await MemoryH.open('./demo')
+try {
+  await db.remember({ key: 'prefs.editor', body: 'Use vim' })
+  console.log(await db.recall({ query: 'editor' }))
+} finally {
+  await db.close()
 }
 ```
 

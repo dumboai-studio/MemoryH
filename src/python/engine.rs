@@ -1,4 +1,5 @@
 use super::{Write, annotated, compaction_stats, python_error};
+use crate::agent::{MemoryService, Operation, ServiceError};
 use crate::engine::{
     EmbeddingAdapter, EngineModels, EvidenceMode, MemoryEngine, QueryContext, RerankAdapter,
     embedding_from_env,
@@ -11,7 +12,7 @@ use pyo3::{
     prelude::*,
     types::PyDict,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
 struct PythonAdapter {
@@ -106,13 +107,51 @@ impl LlmAdapter for PythonAdapter {
 }
 
 #[pyclass(name = "MemoryEngine")]
-pub(super) struct PyMemoryEngine(Option<MemoryEngine>);
+pub(super) struct PyMemoryEngine(Option<MemoryService>);
 
 impl PyMemoryEngine {
-    fn store(&self) -> PyResult<&MemoryEngine> {
+    fn service(&self) -> PyResult<&MemoryService> {
         self.0
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("MemoryH store is closed"))
+    }
+
+    fn store(&self) -> PyResult<&MemoryEngine> {
+        Ok(self
+            .service()?
+            .engine()
+            .expect("Python MemoryEngine wraps an engine"))
+    }
+
+    fn agent_call(
+        &self,
+        py: Python<'_>,
+        operation: Operation,
+        required: impl IntoIterator<Item = (&'static str, String)>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let service = self.service()?;
+        let mut args: Map<String, Value> = options
+            .map(|opts| pythonize::depythonize(opts.as_any()))
+            .transpose()?
+            .unwrap_or_default();
+        args.extend(
+            required
+                .into_iter()
+                .map(|(k, v)| (k.into(), Value::String(v))),
+        );
+        let result = py
+            .detach(|| service.execute(operation, &args))
+            .map_err(service_error)?;
+        Ok(pythonize::pythonize(py, &result)?.unbind())
+    }
+}
+
+fn service_error(error: ServiceError) -> PyErr {
+    match error {
+        ServiceError::Engine(e) => python_error(e),
+        ServiceError::Invalid(msg) => PyValueError::new_err(msg),
+        _ => PyRuntimeError::new_err(error.to_string()),
     }
 }
 
@@ -279,7 +318,8 @@ impl PyMemoryEngine {
                 router = router.with_role(role, adapter);
             }
             MemoryEngine::open(path, storage, models.with_llm_router(router))
-                .map(|store| Self(Some(store)))
+                .and_then(MemoryService::from_engine)
+                .map(|service| Self(Some(service)))
         })
         .map_err(python_error)
     }
@@ -300,9 +340,55 @@ impl PyMemoryEngine {
         let storage = storage_options(cache_bytes, segment_bytes, vector_storage)?;
         py.detach(move || {
             let models = EngineModels::from_config(config.as_deref(), threads)?;
-            MemoryEngine::open(path, storage, models).map(|store| Self(Some(store)))
+            MemoryEngine::open(path, storage, models)
+                .and_then(MemoryService::from_engine)
+                .map(|service| Self(Some(service)))
         })
         .map_err(python_error)
+    }
+
+    /// Save a durable fact. Use request_id for retries and expected_id for guarded edits.
+    #[pyo3(signature = (key, body, **options))]
+    fn remember(
+        &self,
+        py: Python<'_>,
+        key: String,
+        body: String,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        self.agent_call(
+            py,
+            Operation::Remember,
+            [("key", key), ("body", body)],
+            options,
+        )
+    }
+
+    /// Recall a bounded set of records. Accepts namespace, project, top_k and max_chars.
+    #[pyo3(signature = (query, **options))]
+    fn recall(
+        &self,
+        py: Python<'_>,
+        query: String,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        self.agent_call(py, Operation::Recall, [("query", query)], options)
+    }
+
+    /// Return an active page of records and the next_after cursor (None at the end).
+    #[pyo3(signature = (*, namespace=None, after="", limit=50))]
+    fn list_memories(
+        &self,
+        py: Python<'_>,
+        namespace: Option<String>,
+        after: &str,
+        limit: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let service = self.service()?;
+        let result = py
+            .detach(|| service.list_memories(namespace, after, limit))
+            .map_err(service_error)?;
+        Ok(pythonize::pythonize(py, &result)?.unbind())
     }
 
     /// Rotate the active segment and compact all FP32 vectors into SQ8.

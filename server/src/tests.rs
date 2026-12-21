@@ -13,13 +13,12 @@ pub(super) fn test_server(default_ns: Option<&str>) -> (tempfile::TempDir, Serve
         vector_storage: VectorStorage::CompactSq8,
         ..Default::default()
     };
-    let store = Store::open(dir.path(), options.clone()).unwrap();
-    let server = Server::new(
-        Backend::from_store(store),
-        dir.path().to_path_buf(),
-        options.vector_storage,
-        default_ns.map(str::to_owned),
-    );
+    let configured_dir = dir.path().join(".");
+    let store = Store::open(&configured_dir, options).unwrap();
+    let server = Server {
+        configured_dir,
+        memory: MemoryService::from_store(store).with_namespace(default_ns.map(str::to_owned)),
+    };
     (dir, server)
 }
 
@@ -33,18 +32,12 @@ fn call(server: &Server, req: Value) -> Value {
 fn rotation_precedes_retention_even_when_zero_is_explicit() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), Options::default()).unwrap();
-    let server = Server::new(
-        Backend::from_store(store),
-        dir.path().to_owned(),
-        VectorStorage::Fp32,
-        None,
-    );
+    let server = Server {
+        configured_dir: dir.path().to_owned(),
+        memory: MemoryService::from_store(store),
+    };
     let put = |id: &str| {
-        let db = match &server.backend {
-            Backend::Store { db, .. } => db,
-            #[cfg(feature = "engine")]
-            Backend::Engine(_) => unreachable!(),
-        };
+        let db = server.memory.store().unwrap();
         db.apply_with_embeddings(
             &[Mutation::Put(Memory {
                 key: id.into(),
@@ -406,6 +399,10 @@ fn mcp_lifecycle_mvcc_filter_audit_and_compact() {
         }),
     );
     assert_eq!(status["result"]["structuredContent"]["revision"], 4);
+    assert_eq!(
+        status["result"]["structuredContent"]["dir"],
+        server.configured_dir.display().to_string()
+    );
     assert_eq!(
         status["result"]["structuredContent"]["vector_storage"],
         "compact_sq8"

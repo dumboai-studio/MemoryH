@@ -2,7 +2,8 @@
 //! Handshake-based clients and request-scoped clients may use the same server.
 
 use super::{SERVER_NAME, SERVER_VERSION, Server};
-use crate::{schema::tool_definitions, service::Operation};
+use crate::schema::tool_definitions;
+use memoryh::agent::Operation;
 use serde_json::{Map, Value, json};
 
 pub(super) const CURRENT: &str = "2026-07-28";
@@ -61,18 +62,7 @@ fn initialize(params: Option<&Value>, instructions: &str) -> Value {
 }
 
 fn tool_operation(name: &str) -> Option<Operation> {
-    Some(match name {
-        "memory_remember" => Operation::Remember,
-        "memory_recall" => Operation::Recall,
-        "memory_put" => Operation::Put,
-        "memory_replace" => Operation::Replace,
-        "memory_retract" => Operation::Retract,
-        "memory_search" => Operation::Search,
-        "memory_get" => Operation::Get,
-        "memory_audit" => Operation::Audit,
-        "memory_compact" => Operation::Compact,
-        _ => return None,
-    })
+    Operation::from_name(name.strip_prefix("memory_")?)
 }
 
 impl Server {
@@ -131,7 +121,7 @@ impl Server {
                 "expected protocolVersion and clientCapabilities in params._meta",
             ));
         }
-        let instructions = if self.backend.read_only() {
+        let instructions = if self.memory.read_only() {
             READ_ONLY
         } else {
             INSTRUCTIONS
@@ -145,8 +135,8 @@ impl Server {
             })),
             "ping" => Ok(json!({})),
             "tools/list" => {
-                let mut tools = tool_definitions(self.backend.mode_name() == "engine");
-                if self.backend.read_only() {
+                let mut tools = tool_definitions(self.memory.mode_name() == "engine");
+                if self.memory.read_only() {
                     tools.retain(|t| {
                         tool_operation(t["name"].as_str().unwrap()).is_some_and(|op| !op.writes())
                     });
@@ -213,8 +203,16 @@ impl Server {
 
         let operation =
             tool_operation(name).ok_or_else(|| (-32602, format!("unknown tool: {name}")))?;
-        match self.execute(operation, args) {
-            Ok(payload) => Ok(tool_ok(payload)),
+        match self.memory.execute(operation, args) {
+            Ok(mut payload) => {
+                // MCP reports --dir as supplied. Only the SDK needs the resolved path.
+                if matches!(operation, Operation::Audit)
+                    && let Some(dir) = payload.get_mut("dir")
+                {
+                    *dir = json!(self.configured_dir.display().to_string());
+                }
+                Ok(tool_ok(payload))
+            }
             Err(err) => Ok(tool_error(&err.to_string())),
         }
     }

@@ -1,13 +1,28 @@
-//! Operations shared by the MCP and REST adapters. No HTTP or JSON-RPC envelopes.
+//! High-level memory operations for embedded callers, Python and servers.
+//! The service owns one open store or engine and its lazy request journal.
+//! It does not start a listener or load additional models.
+//!
+//! ```
+//! use memoryh::{Options, Store, agent::MemoryService};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let dir = tempfile::tempdir()?;
+//! let memory = MemoryService::from_store(Store::open(dir.path(), Options::default())?);
+//! let saved = memory.remember("prefs.editor", "Use vim")?;
+//! let context = memory.recall("editor")?;
+//! assert_eq!(context["records"][0]["id"], saved["id"]);
+//! # Ok(()) }
+//! ```
+mod backend;
+mod operations;
+mod retry;
+#[cfg(test)]
+mod tests;
+
 use crate::{
-    agent,
-    backend::{Backend, SearchHits},
-    retry,
-};
-use memoryh::{
     CompactionOptions, CompactionStats, Memory, MemoryFilter, MemoryMeta, Mutation, Record,
     VectorStorage,
 };
+use backend::{Backend, SearchHits};
 use serde_json::{Map, Value, json};
 use std::{
     path::PathBuf,
@@ -16,9 +31,9 @@ use std::{
 };
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ServiceError {
-    #[error("unknown operation")]
-    Unknown,
+pub enum ServiceError {
+    #[error("{0}")]
+    Journal(String),
     #[error(
         "this directory has an embedding space and is read-only in Store mode. Reopen in Engine mode with the original models to write"
     )]
@@ -26,7 +41,7 @@ pub(crate) enum ServiceError {
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
-    Engine(#[from] memoryh::Error),
+    Engine(#[from] crate::Error),
 }
 
 impl From<String> for ServiceError {
@@ -35,18 +50,26 @@ impl From<String> for ServiceError {
     }
 }
 
+impl From<&str> for ServiceError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_owned())
+    }
+}
+
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct Server {
-    pub(crate) requests: retry::Requests,
-    pub(crate) backend: Backend,
-    pub(crate) dir: PathBuf,
-    pub(crate) vector_storage: VectorStorage,
-    pub(crate) default_namespace: Option<String>,
+/// A shared entry point for versioned writes, bounded recall and raw operations.
+/// Use one instance per directory. Share it across callers with an Arc.
+pub struct MemoryService {
+    requests: retry::Requests,
+    backend: Backend,
+    dir: PathBuf,
+    vector_storage: VectorStorage,
+    default_namespace: Option<String>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Operation {
+pub enum Operation {
     Put,
     Replace,
     Retract,
@@ -59,7 +82,23 @@ pub(crate) enum Operation {
 }
 
 impl Operation {
-    pub(crate) fn writes(self) -> bool {
+    /// Resolve an operation name without a transport prefix.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "remember" => Self::Remember,
+            "recall" => Self::Recall,
+            "put" => Self::Put,
+            "replace" => Self::Replace,
+            "retract" => Self::Retract,
+            "search" => Self::Search,
+            "get" => Self::Get,
+            "audit" => Self::Audit,
+            "compact" => Self::Compact,
+            _ => return None,
+        })
+    }
+
+    pub fn writes(self) -> bool {
         matches!(
             self,
             Self::Put | Self::Replace | Self::Retract | Self::Remember | Self::Compact
@@ -94,23 +133,88 @@ impl Operation {
     }
 }
 
-impl Server {
-    pub(crate) fn new(
-        backend: Backend,
-        dir: PathBuf,
-        vector_storage: VectorStorage,
-        default_namespace: Option<String>,
-    ) -> Self {
+impl MemoryService {
+    /// Use keyword retrieval. A store already bound to a model opens read-only.
+    pub fn from_store(store: crate::Store) -> Self {
+        let dir = store.log.directory().to_owned();
+        let vector_storage = store.vector_storage();
         Self {
             requests: Default::default(),
-            backend,
+            backend: Backend::from_store(store),
             dir,
             vector_storage,
-            default_namespace,
+            default_namespace: None,
         }
     }
 
-    pub(crate) fn execute(
+    /// Reuse the engine's model handles and its exclusive directory lock.
+    #[cfg(feature = "engine")]
+    pub fn from_engine(engine: crate::engine::MemoryEngine) -> crate::Result<Self> {
+        let (dir, vector_storage) = engine.storage_info()?;
+        Ok(Self {
+            dir,
+            vector_storage,
+            requests: Default::default(),
+            backend: Backend::Engine(Box::new(engine)),
+            default_namespace: None,
+        })
+    }
+
+    /// Set the fallback scope for operations that omit the namespace.
+    pub fn with_namespace(mut self, namespace: Option<String>) -> Self {
+        self.default_namespace = namespace.filter(|ns| !ns.is_empty());
+        self
+    }
+
+    pub fn mode_name(&self) -> &'static str {
+        self.backend.mode_name()
+    }
+    pub fn read_only(&self) -> bool {
+        self.backend.read_only()
+    }
+    pub fn revision(&self) -> crate::Result<u64> {
+        self.backend.revision()
+    }
+
+    #[cfg(feature = "engine")]
+    pub fn engine(&self) -> Option<&crate::engine::MemoryEngine> {
+        match &self.backend {
+            Backend::Engine(engine) => Some(engine),
+            Backend::Store { .. } => None,
+        }
+    }
+
+    /// Access the keyword store for lower-level writes, if opened writable.
+    pub fn store(&self) -> Option<&crate::SharedStore> {
+        match &self.backend {
+            Backend::Store {
+                db,
+                read_only: false,
+            } => Some(db),
+            _ => None,
+        }
+    }
+
+    /// Save a durable fact under a stable key. For guarded writes or retries with
+    /// an explicit request_id, use [Self::execute] with [Operation::Remember].
+    pub fn remember(&self, key: &str, body: &str) -> Result<Value, ServiceError> {
+        self.execute(
+            Operation::Remember,
+            &Map::from_iter([("key".into(), key.into()), ("body".into(), body.into())]),
+        )
+    }
+
+    /// Retrieve a bounded context including preferences, using the default scope.
+    pub fn recall(&self, query: &str) -> Result<Value, ServiceError> {
+        self.execute(
+            Operation::Recall,
+            &Map::from_iter([("query".into(), query.into())]),
+        )
+    }
+
+    /// Execute an operation with its JSON argument object, without protocol envelopes.
+    /// The result is the same structured payload exposed by the server.
+    pub fn execute(
         &self,
         operation: Operation,
         args: &Map<String, Value>,
@@ -124,19 +228,19 @@ impl Server {
             )));
         }
         match operation {
-            Operation::Remember => self.tool_remember(args).map_err(Into::into),
-            Operation::Recall => self.tool_recall(args).map_err(Into::into),
+            Operation::Remember => self.remember_inner(args),
+            Operation::Recall => self.recall_inner(args),
             Operation::Put => self.put_memory(args),
             Operation::Replace => self.replace_memory(args),
             Operation::Retract => self.retract_memory(args),
             Operation::Search => self.search_memory(args),
             Operation::Get => self.get_memory(args),
             Operation::Audit => self.audit_memory(args),
-            Operation::Compact => self.tool_compact(args).map_err(Into::into),
+            Operation::Compact => self.compact(args),
         }
     }
 
-    pub(crate) fn build_memory(
+    fn build_memory(
         &self,
         args: &Map<String, Value>,
         previous: Option<&Memory>,
@@ -149,7 +253,7 @@ impl Server {
             }
             opt_str_vec(args, field)
         };
-        let meta = MemoryMeta {
+        let mut meta = MemoryMeta {
             namespace: if previous.is_some() && !args.contains_key("namespace") {
                 prior.and_then(|m| m.namespace.clone())
             } else {
@@ -164,6 +268,11 @@ impl Server {
                 .unwrap_or_else(|| prior.is_some_and(|m| m.standalone)),
             timestamp_ms: opt_i64(args, "timestamp_ms")?.or_else(|| prior?.timestamp_ms),
         };
+        if let Some(tag) = operations::context_tag(&key)
+            && !meta.tags.contains(&tag)
+        {
+            meta.tags.push(tag);
+        }
         if meta.session_id.as_deref() == Some("")
             || meta.role.as_deref().is_some_and(|s| s.trim().is_empty())
         {
@@ -185,8 +294,7 @@ impl Server {
     }
 
     fn put_memory(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
-        let mut memory = self.build_memory(args, None)?;
-        agent::ensure_context_tag(&mut memory);
+        let memory = self.build_memory(args, None)?;
         let id = memory.id.clone();
         let key = memory.key.clone();
         let revision = self.backend.apply(&[Mutation::Put(memory)])?;
@@ -204,11 +312,10 @@ impl Server {
             .backend
             .get(&original_key(args)?)?
             .filter(|r| r.memory.id == expected_id)
-            .ok_or_else(|| memoryh::Error::Conflict("expected_id is no longer active".into()))?;
+            .ok_or_else(|| crate::Error::Conflict("expected_id is no longer active".into()))?;
         // Inherit exactly the version guarded by the CAS below, including its
         // namespace when the caller did not explicitly supply one.
-        let mut memory = self.build_memory(args, Some(&current.memory))?;
-        agent::ensure_context_tag(&mut memory);
+        let memory = self.build_memory(args, Some(&current.memory))?;
         let id = memory.id.clone();
         let key = memory.key.clone();
         let revision = self.backend.apply(&[Mutation::Replace {
@@ -239,11 +346,11 @@ impl Server {
         }))
     }
 
-    pub(crate) fn search(
+    fn search(
         &self,
         args: &Map<String, Value>,
         top_k: usize,
-        tagged: memoryh::TaggedContext<'_>,
+        tagged: crate::TaggedContext<'_>,
     ) -> Result<SearchHits, ServiceError> {
         let query = req_str(args, "query")?;
         let namespace = resolve_namespace(args, self.default_namespace.as_deref())?;
@@ -276,7 +383,8 @@ impl Server {
         Ok(payload)
     }
 
-    pub(crate) fn list_memories(
+    /// List active keys in lexicographic order, strictly after the supplied cursor.
+    pub fn list_memories(
         &self,
         namespace: Option<String>,
         after: &str,
@@ -360,7 +468,7 @@ impl Server {
         }))
     }
 
-    fn tool_compact(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn compact(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
         let compact = opt_bool(args, "compact_vectors")?.unwrap_or(true);
         let rotate_active = opt_bool(args, "rotate_active")?.unwrap_or(false);
         let keep_recent_fp32 = usize::try_from(opt_u64(args, "keep_recent_fp32")?.unwrap_or(0))
@@ -368,12 +476,10 @@ impl Server {
         let archive_keep_recent = opt_u64(args, "archive_keep_recent")?;
 
         let stats = if compact {
-            self.backend
-                .compact_vectors(CompactionOptions {
-                    rotate_active,
-                    keep_recent_fp32,
-                })
-                .map_err(|e| e.to_string())?
+            self.backend.compact_vectors(CompactionOptions {
+                rotate_active,
+                keep_recent_fp32,
+            })?
         } else if rotate_active || keep_recent_fp32 > 0 {
             return Err(
                 "rotate_active and keep_recent_fp32 require compact_vectors to be enabled".into(),
@@ -382,10 +488,7 @@ impl Server {
             CompactionStats::default()
         };
         let archived = match archive_keep_recent {
-            Some(keep) => self
-                .backend
-                .archive_retired_segments(keep)
-                .map_err(|e| e.to_string())?,
+            Some(keep) => self.backend.archive_retired_segments(keep)?,
             None => 0,
         };
         Ok(json!({
@@ -409,11 +512,11 @@ fn generate_id() -> String {
 
 fn original_key(args: &Map<String, Value>) -> Result<String, String> {
     let key = req_str(args, "key")?;
-    memoryh::validate_original_key(&key).map_err(|e| e.to_string())?;
+    crate::validate_original_key(&key).map_err(|e| e.to_string())?;
     Ok(key)
 }
 
-pub(crate) fn req_str(args: &Map<String, Value>, key: &str) -> Result<String, String> {
+fn req_str(args: &Map<String, Value>, key: &str) -> Result<String, String> {
     match args.get(key) {
         Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
         Some(Value::String(_)) => Err(format!("`{key}` must not be empty")),
@@ -422,7 +525,7 @@ pub(crate) fn req_str(args: &Map<String, Value>, key: &str) -> Result<String, St
     }
 }
 
-pub(crate) fn opt_str(args: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+fn opt_str(args: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
@@ -445,7 +548,7 @@ fn opt_str_vec(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, Stri
     }
 }
 
-pub(crate) fn opt_u64(args: &Map<String, Value>, key: &str) -> Result<Option<u64>, String> {
+fn opt_u64(args: &Map<String, Value>, key: &str) -> Result<Option<u64>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -455,14 +558,14 @@ pub(crate) fn opt_u64(args: &Map<String, Value>, key: &str) -> Result<Option<u64
     }
 }
 
-pub(crate) fn search_limit(args: &Map<String, Value>) -> Result<usize, String> {
+fn search_limit(args: &Map<String, Value>) -> Result<usize, String> {
     match opt_u64(args, "top_k")?.unwrap_or(5) {
         n @ 1..=50 => Ok(n as usize),
         _ => Err("top_k must be between 1 and 50".into()),
     }
 }
 
-pub(crate) fn opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
+fn opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -472,7 +575,7 @@ pub(crate) fn opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64
     }
 }
 
-pub(crate) fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -480,7 +583,7 @@ pub(crate) fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bo
     }
 }
 
-pub(crate) fn resolve_namespace(
+fn resolve_namespace(
     args: &Map<String, Value>,
     default_namespace: Option<&str>,
 ) -> Result<Option<String>, String> {
@@ -495,7 +598,7 @@ pub(crate) fn resolve_namespace(
     }
 }
 
-pub(crate) fn record_json(record: &Record) -> Value {
+fn record_json(record: &Record) -> Value {
     let mut obj = json!({
         "id": record.memory.id,
         "key": record.memory.key,

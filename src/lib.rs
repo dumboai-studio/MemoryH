@@ -1,6 +1,8 @@
 //! Embedded storage for versioned memories with a bounded RAM cache and a
 //! durable, append-only disk tier. All mutations in a batch share one revision.
 
+#[cfg(feature = "agent")]
+pub mod agent;
 #[cfg(feature = "engine")]
 pub mod engine;
 #[cfg(feature = "engine")]
@@ -19,7 +21,7 @@ pub use retrieval::{
     TreeLayout, query_variants,
 };
 pub(crate) use storage::embedding_values;
-#[cfg(any(feature = "engine", feature = "mcp"))]
+#[cfg(feature = "agent")]
 pub use storage::migration;
 pub use storage::{
     CacheStats, CompactionOptions, CompactionStats, RevisionCursor, SharedStore, Store,

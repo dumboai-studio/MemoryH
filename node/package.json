@@ -1,0 +1,21 @@
+{
+  "name": "memoryh-node",
+  "version": "0.1.0",
+  "description": "Embedded MemoryH for Node.js with native keyword and model-backed recall",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/elloray/MemoryH.git",
+    "directory": "node"
+  },
+  "type": "commonjs",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "engines": { "node": ">=20" },
+  "files": ["index.js", "index.d.ts", "memoryh.node", "LICENSE"],
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "npm run build",
+    "test": "node --test test/*.test.mjs"
+  }
+}

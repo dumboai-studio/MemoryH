@@ -1,10 +1,10 @@
 //! Durable request identities for memory_remember. The main WAL is authoritative
 //! for commits. A reservation pins the intended CAS before the encoder runs,
 //! including a no-op's original ID, without adding a revision to the user's data.
-use crate::service::opt_str;
+use super::{ServiceError, opt_str};
+use crate::migration::REQUESTS;
+use crate::{Memory, Mutation, Options, Record, SharedStore, Store};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use memoryh::migration::REQUESTS;
-use memoryh::{Memory, Mutation, Options, Record, SharedStore, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -166,7 +166,7 @@ impl Requests {
         }
     }
 
-    fn journal(&self, directory: &Path) -> Result<SharedStore, String> {
+    fn journal(&self, directory: &Path) -> Result<SharedStore, ServiceError> {
         let mut log = self.journal.lock().unwrap();
         if let Some(db) = &*log {
             return Ok(db.clone());
@@ -178,22 +178,22 @@ impl Requests {
                 ..Default::default()
             },
         )
-        .map_err(|e| format!("cannot open request journal: {e}"))?
+        .map_err(|e| ServiceError::Journal(format!("cannot open request journal: {e}")))?
         .into_shared();
         *log = Some(db.clone());
         Ok(db)
     }
 
-    fn lookup(db: &SharedStore, request: &Request) -> Result<Option<Reservation>, String> {
-        let Some(row) = db.get(&request.slot).map_err(|e| e.to_string())? else {
+    fn lookup(db: &SharedStore, request: &Request) -> Result<Option<Reservation>, ServiceError> {
+        let Some(row) = db.get(&request.slot)? else {
             return Ok(None);
         };
         let saved: Binding = serde_json::from_str(&row.memory.source)
-            .map_err(|e| format!("invalid request reservation: {e}"))?;
+            .map_err(|e| ServiceError::Journal(format!("invalid request reservation: {e}")))?;
         if saved.fingerprint != request.fingerprint {
             return Err("request_id is already bound to different arguments".into());
         }
-        saved.decision.resolve().map(Some)
+        Ok(Some(saved.decision.resolve()?))
     }
 
     /// Old reserved keys can only replay an existing receipt. Never reserve a
@@ -202,11 +202,11 @@ impl Requests {
         &self,
         directory: &Path,
         request: &Request,
-    ) -> Result<Option<Reservation>, String> {
+    ) -> Result<Option<Reservation>, ServiceError> {
         if !directory
             .join(REQUESTS)
             .try_exists()
-            .map_err(|e| e.to_string())?
+            .map_err(crate::Error::from)?
         {
             return Ok(None);
         }
@@ -220,7 +220,7 @@ impl Requests {
         directory: &Path,
         request: &Request,
         propose: impl FnOnce() -> Result<Reservation, Precondition>,
-    ) -> Result<(Reservation, bool), String> {
+    ) -> Result<(Reservation, bool), ServiceError> {
         let db = self.journal(directory)?;
         if let Some(saved) = Self::lookup(&db, request)? {
             return Ok((saved, true));
@@ -236,14 +236,17 @@ impl Requests {
         match db.apply(&[Mutation::Put(Memory {
             key: request.slot.clone(),
             id: request.slot.clone(),
-            source: serde_json::to_string(&saved).map_err(|e| e.to_string())?,
+            source: serde_json::to_string(&saved)
+                .map_err(|e| ServiceError::Journal(e.to_string()))?,
             ..Default::default()
         })]) {
             Ok(_) => Ok((saved.decision.resolve()?, false)),
-            Err(e @ memoryh::Error::Conflict(_)) => Self::lookup(&db, request)?
+            Err(e @ crate::Error::Conflict(_)) => Self::lookup(&db, request)?
                 .map(|winner| (winner, true))
-                .ok_or_else(|| e.to_string()),
-            Err(e) => Err(format!("cannot persist request reservation: {e}")),
+                .ok_or_else(|| e.into()),
+            Err(e) => Err(ServiceError::Journal(format!(
+                "cannot persist request reservation: {e}"
+            ))),
         }
     }
 
@@ -255,7 +258,7 @@ impl Requests {
         directory: &Path,
         request: &Request,
         mut plan: Reservation,
-    ) -> Result<(), String> {
+    ) -> Result<(), ServiceError> {
         let db = self.journal(directory)?;
         plan.rejected = true;
         let saved = Binding {
@@ -268,18 +271,17 @@ impl Requests {
             memory: Memory {
                 key: request.slot.clone(),
                 id: id.clone(),
-                source: serde_json::to_string(&saved).map_err(|e| e.to_string())?,
+                source: serde_json::to_string(&saved)
+                    .map_err(|e| ServiceError::Journal(e.to_string()))?,
                 ..Default::default()
             },
         };
         match db.apply(&[change]) {
             Ok(_) => Ok(()),
-            Err(memoryh::Error::Conflict(_))
-                if db.get_by_id(&id).map_err(|e| e.to_string())?.is_some() =>
-            {
-                Ok(())
-            }
-            Err(e) => Err(format!("cannot record request conflict: {e}")),
+            Err(crate::Error::Conflict(_)) if db.get_by_id(&id)?.is_some() => Ok(()),
+            Err(e) => Err(ServiceError::Journal(format!(
+                "cannot record request conflict: {e}"
+            ))),
         }
     }
 }
@@ -290,7 +292,7 @@ mod tests {
 
     #[test]
     fn legacy_journal_resumes_only_verifiable_creates_and_replacements() {
-        let (_dir, server) = crate::tests::test_server(None);
+        let (_dir, server) = crate::agent::tests::test_service(None);
         let journal = server.requests.journal(&server.dir).unwrap();
         let pending = |key: &str, before: Option<&str>| {
             let args = json!({"key":key, "body":"saved", "request_id":key});
@@ -330,8 +332,13 @@ mod tests {
                 expected_id: "contested".into(),
             }])
             .unwrap();
-        let retry = |args: &Value| server.tool_remember(args.as_object().unwrap());
-        assert!(retry(&contested).unwrap_err().contains("conflict"));
+        let retry = |args: &Value| server.remember_inner(args.as_object().unwrap());
+        assert!(
+            retry(&contested)
+                .unwrap_err()
+                .to_string()
+                .contains("conflict")
+        );
         assert!(server.backend.get("contested").unwrap().is_none());
         assert_eq!(retry(&untouched).unwrap()["id"], "reserved-untouched");
         assert_eq!(retry(&update).unwrap()["supersedes"], "live");

@@ -113,24 +113,58 @@ switching. The Engine rejects incompatible bindings on open.
 ## Use the same models in an SDK
 
 Build with the `engine` feature. The Rust SDK owns the configuration loader.
-The server and Python extension use it directly. Neither SDK needs a running
-server. These examples select a file explicitly. For automatic selection,
-use `EngineModels::from_config(None, 4)` or `MemoryEngine.from_config("data")`.
+The server, Python extension and [Node.js SDK](../node/README.md) use it directly.
+Embedded callers do not need a running server. These examples select a file
+explicitly. Omit the config path for automatic selection.
 
 ```rust
-use memoryh::{Options, engine::{EngineModels, MemoryEngine}};
+use memoryh::{Options, agent::MemoryService, engine::{EngineModels, MemoryEngine}};
 use std::path::Path;
 
 let models = EngineModels::from_config(Some(Path::new("models.toml")), 4)?;
 let engine = MemoryEngine::open("data", Options::default(), models)?;
+let memory = MemoryService::from_engine(engine)?;
+let saved = memory.remember("prefs.editor", "Use vim")?;
+let context = memory.recall("Which editor?")?;
 ```
 
 ```python
 from memoryh_store import MemoryEngine
 
 engine = MemoryEngine.from_config("data", "models.toml")
-engine.close()
+try:
+    saved = engine.remember("prefs.editor", "Use vim", request_id="save-1")
+    context = engine.recall("Which editor?", top_k=3, max_chars=500)
+    page = engine.list_memories(limit=10)
+finally:
+    engine.close()
 ```
+
+```js
+import { MemoryH } from 'memoryh-node'
+
+const db = await MemoryH.open('data', { mode: 'engine', config: 'models.toml' })
+try {
+  await db.remember({ key: 'prefs.editor', body: 'Use vim', request_id: 'save-1' })
+  const context = await db.recall({ query: 'Which editor?', top_k: 3, max_chars: 500 })
+  const page = await db.listMemories({ limit: 10 })
+} finally {
+  await db.close()
+}
+```
+
+The SDK and server share the [remember and recall rules](mcp.md), including
+version guards, request receipts, preference and project tags, and excerpt
+budgets. Python accepts the same keyword options as the corresponding MCP
+tools. In Rust, use `MemoryService::execute(Operation::Remember, &args)` or
+`Operation::Recall` with a `serde_json::Map<String, Value>` for additional
+options. To use keyword retrieval without inference, enable just the `agent`
+feature and pass an open `Store` to `MemoryService::from_store`.
+
+Open a directory once. Close the SDK before starting a server on the same
+directory or vice versa. The same `request_id` and identical arguments can
+be replayed across these entry points. Give each distinct write a new ID.
+Check `active` on replay, since the saved version may have been superseded.
 
 On Apple Silicon, prepare the [MLX models](#choose-models-locally) once.
 Python runs inference in the extension process without `mlx`, `mlx-lm`
@@ -140,8 +174,8 @@ For ONNX roles, set `ONNX_RUNTIME_LIB` to the ONNX Runtime library.
 For large stores, build ScaNN with `bash scripts/build-scann.sh` or set
 `MEMORYH_SCANN_LIB` to the native library from the server archive.
 
-Without a config file or model directories the SDK entry points report an
-error. The server can still open in store mode. Existing `EngineModels::load`
+Without a config file or model directories, opening an engine reports an
+error. The server and Node.js SDK can still open in store mode. Existing `EngineModels::load`
 and Python `MemoryEngine(..., callbacks=...)` calls keep their original
 selection rules and do not read `models.toml`.
 
