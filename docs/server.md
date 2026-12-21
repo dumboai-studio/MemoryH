@@ -37,9 +37,9 @@ reindexing. Store mode opens model-bound data read-only.
 
 ## Choose models locally
 
-The Engine reads `~/.memoryh/models.toml` at startup if it exists, regardless
-of the data directory selected by `--dir`. To use a different file, set
-`MEMORYH_CONFIG` or pass `--config FILE`. The command-line flag takes precedence.
+The server and SDK `from_config` entry points read `~/.memoryh/models.toml`
+independently of the data directory. An explicit path (`--config FILE` on the
+server) takes precedence over `MEMORYH_CONFIG`, then the default file.
 If no file is specified and the default file is absent, existing settings
 continue to apply. An invalid file or a missing explicit path stops startup.
 
@@ -109,6 +109,41 @@ binding can reuse their vectors. Changing only the reranker leaves them
 intact. When moving from a different embedding space (including ONNX INT8
 or GGML Q8), re-encode the original records into a new directory before
 switching. The Engine rejects incompatible bindings on open.
+
+## Use the same models in an SDK
+
+Build with the `engine` feature. The Rust SDK owns the configuration loader.
+The server and Python extension use it directly. Neither SDK needs a running
+server. These examples select a file explicitly. For automatic selection,
+use `EngineModels::from_config(None, 4)` or `MemoryEngine.from_config("data")`.
+
+```rust
+use memoryh::{Options, engine::{EngineModels, MemoryEngine}};
+use std::path::Path;
+
+let models = EngineModels::from_config(Some(Path::new("models.toml")), 4)?;
+let engine = MemoryEngine::open("data", Options::default(), models)?;
+```
+
+```python
+from memoryh_store import MemoryEngine
+
+engine = MemoryEngine.from_config("data", "models.toml")
+engine.close()
+```
+
+On Apple Silicon, prepare the [MLX models](#choose-models-locally) once.
+Python runs inference in the extension process without `mlx`, `mlx-lm`
+or a worker process. For standalone use set `MEMORYH_QUERY_PLANNING=0` and
+`MEMORYH_DERIVED_VIEWS=0` when no generation service is configured.
+For ONNX roles, set `ONNX_RUNTIME_LIB` to the ONNX Runtime library.
+For large stores, build ScaNN with `bash scripts/build-scann.sh` or set
+`MEMORYH_SCANN_LIB` to the native library from the server archive.
+
+Without a config file or model directories the SDK entry points report an
+error. The server can still open in store mode. Existing `EngineModels::load`
+and Python `MemoryEngine(..., callbacks=...)` calls keep their original
+selection rules and do not read `models.toml`.
 
 ## Connect both clients
 

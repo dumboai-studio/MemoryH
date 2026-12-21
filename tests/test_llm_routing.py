@@ -69,6 +69,26 @@ class GenerationRoutingTest(unittest.TestCase):
 
 class HostInferenceTest(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
+    def test_model_config_errors_precede_opening_the_store(self):
+        import memoryh_store
+
+        if not hasattr(memoryh_store, "MemoryEngine"):
+            self.skipTest("requires the engine feature")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp}, clear=True):
+            data = Path(tmp) / "data"
+            load = memoryh_store.MemoryEngine.from_config
+            with self.assertRaisesRegex(RuntimeError, "no model configuration"):
+                load(data)
+            os.environ["MEMORYH_CONFIG"] = str(Path(tmp) / "missing.toml")
+            with self.assertRaisesRegex(RuntimeError, "missing.toml"):
+                load(data)
+            explicit = Path(tmp) / "explicit.toml"
+            explicit.write_text("[unknown]")
+            with self.assertRaisesRegex(RuntimeError, "explicit.toml"):
+                load(data, explicit)
+            self.assertFalse(data.exists())
+
+    @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
     def test_engine_keyword_only_options_and_constructor_errors(self):
         import memoryh_store
 

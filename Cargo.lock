@@ -1053,6 +1053,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokenizers",
+ "toml",
  "unicode-normalization",
  "unicode-segmentation",
  "ureq",
@@ -1074,7 +1075,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "toml",
 ]
 
 [[package]]

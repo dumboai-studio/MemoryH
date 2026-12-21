@@ -22,4 +22,5 @@ cache-keys = [
     { file = "Cargo.toml" },
     { file = "Cargo.lock" },
     { file = "src/**/*.rs" },
+    { file = "scripts/model-weights.sha256" },
 ]

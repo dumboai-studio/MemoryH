@@ -10,6 +10,7 @@ on:
       - 'scripts/prepare-mlx.sh'
       - 'scripts/model-weights.sha256'
       - 'native/mlx/**'
+      - 'src/engine/config.rs'
       - 'src/engine/mlx/**'
       - 'src/engine/mlx.*'
       - 'scripts/build-scann.sh'

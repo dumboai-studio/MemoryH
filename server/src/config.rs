@@ -8,13 +8,7 @@ pub(crate) struct Config {
     pub(crate) options: Options,
     pub(crate) default_namespace: Option<String>,
     #[cfg(feature = "engine")]
-    pub(crate) inference: crate::inference::Inference,
-    #[cfg(feature = "engine")]
-    pub(crate) encoder_dir: Option<PathBuf>,
-    #[cfg(feature = "engine")]
-    pub(crate) reranker_dir: Option<PathBuf>,
-    #[cfg(feature = "engine")]
-    pub(crate) ort_lib: Option<PathBuf>,
+    pub(crate) models: Option<memoryh::engine::ModelConfig>,
     #[cfg(feature = "engine")]
     pub(crate) threads: usize,
 }
@@ -166,39 +160,13 @@ impl Config {
         };
 
         #[cfg(feature = "engine")]
-        let config = inference_config_path(config)?;
-        #[cfg(feature = "engine")]
-        let inference = config
-            .as_deref()
-            .map(crate::inference::Inference::read)
-            .transpose()?
-            .unwrap_or_default();
-        #[cfg(feature = "engine")]
-        let (encoder_dir, reranker_dir) = inference.dirs(encoder_dir, reranker_dir);
-        #[cfg(feature = "engine")]
-        let ort_lib = match ort_lib {
-            Some(path) => {
-                if path.as_os_str().is_empty() {
-                    return Err("--ort-lib must not be empty".into());
-                }
-                Some(path)
-            }
-            None => match env::var_os("ONNX_RUNTIME_LIB") {
-                Some(val) if val.is_empty() => {
-                    return Err("ONNX_RUNTIME_LIB must not be empty".into());
-                }
-                Some(val) => Some(PathBuf::from(val)),
-                None => None,
-            },
-        };
-
-        #[cfg(feature = "engine")]
-        match (&encoder_dir, &reranker_dir) {
-            (None, None) if config.is_none() => {}
-            (Some(enc), Some(rank))
-                if !enc.as_os_str().is_empty() && !rank.as_os_str().is_empty() => {}
-            _ => return Err("Engine mode requires both --encoder-dir and --reranker-dir".into()),
-        }
+        let models = memoryh::engine::ModelConfig::resolve(
+            config.as_deref(),
+            encoder_dir,
+            reranker_dir,
+            ort_lib,
+        )
+        .map_err(|e| e.to_string())?;
         #[cfg(not(feature = "engine"))]
         if env::var_os("MEMORYH_CONFIG").is_some()
             || env::var_os("MEMORYH_ENCODER_DIR").is_some()
@@ -213,32 +181,11 @@ impl Config {
             options,
             default_namespace,
             #[cfg(feature = "engine")]
-            inference,
-            #[cfg(feature = "engine")]
-            encoder_dir,
-            #[cfg(feature = "engine")]
-            reranker_dir,
-            #[cfg(feature = "engine")]
-            ort_lib,
+            models,
             #[cfg(feature = "engine")]
             threads,
         }))
     }
-}
-
-#[cfg(feature = "engine")]
-fn inference_config_path(cli: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
-    if let Some(path) = cli.or_else(|| env::var_os("MEMORYH_CONFIG").map(PathBuf::from)) {
-        return Ok(Some(path));
-    }
-    let Some(home) = env::home_dir().filter(|dir| dir.is_absolute()) else {
-        return Ok(None);
-    };
-    let path = home.join(".memoryh/models.toml");
-    let exists = path
-        .try_exists()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(exists.then_some(path))
 }
 
 fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {

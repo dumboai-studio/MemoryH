@@ -153,6 +153,22 @@ fn argument<'a, 'py, T: FromPyObject<'a, 'py>>(
     })
 }
 
+fn storage_options(
+    cache_bytes: Option<usize>,
+    segment_bytes: Option<u64>,
+    vector_storage: &str,
+) -> PyResult<Options> {
+    let mut storage = Options::default()
+        .with_vector_storage(vector_storage.parse().map_err(PyValueError::new_err)?);
+    if let Some(size) = cache_bytes {
+        storage.cache_bytes = size;
+    }
+    if let Some(size) = segment_bytes {
+        storage.segment_bytes = size;
+    }
+    Ok(storage)
+}
+
 #[pymethods]
 impl PyMemoryEngine {
     #[new]
@@ -179,14 +195,7 @@ impl PyMemoryEngine {
             rerank_concurrency: usize = 1,
             vector_storage: &str = "fp32",
         );
-        let mut storage = Options::default()
-            .with_vector_storage(vector_storage.parse().map_err(PyValueError::new_err)?);
-        if let Some(size) = cache_bytes {
-            storage.cache_bytes = size;
-        }
-        if let Some(size) = segment_bytes {
-            storage.segment_bytes = size;
-        }
+        let storage = storage_options(cache_bytes, segment_bytes, vector_storage)?;
         if embedding_dimension == 0 {
             return Err(PyValueError::new_err(
                 "embedding_dimension must be positive",
@@ -274,6 +283,28 @@ impl PyMemoryEngine {
         })
         .map_err(python_error)
     }
+
+    /// Open with the same model selection as the server. If config is omitted,
+    /// use MEMORYH_CONFIG, ~/.memoryh/models.toml or the model directory variables.
+    #[staticmethod]
+    #[pyo3(signature = (path, config=None, *, threads=4, cache_bytes=None, segment_bytes=None, vector_storage="fp32"))]
+    fn from_config(
+        py: Python<'_>,
+        path: PathBuf,
+        config: Option<PathBuf>,
+        threads: usize,
+        cache_bytes: Option<usize>,
+        segment_bytes: Option<u64>,
+        vector_storage: &str,
+    ) -> PyResult<Self> {
+        let storage = storage_options(cache_bytes, segment_bytes, vector_storage)?;
+        py.detach(move || {
+            let models = EngineModels::from_config(config.as_deref(), threads)?;
+            MemoryEngine::open(path, storage, models).map(|store| Self(Some(store)))
+        })
+        .map_err(python_error)
+    }
+
     /// Rotate the active segment and compact all FP32 vectors into SQ8.
     fn compact_vectors(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let store = self.store()?;

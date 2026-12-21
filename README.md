@@ -297,6 +297,8 @@ maturin develop --release --features python,engine,pyo3/extension-module
 bash scripts/build-scann.sh && uv run --script scripts/prepare-ggml.py
 ```
 
+On Apple Silicon, you can use native MLX with the [same models.toml as the server](docs/server.md#use-the-same-models-in-an-sdk). Run `bash scripts/prepare-mlx.sh` in place of the GGML preparation step and open a new or compatible store with `MemoryEngine.from_config("memoryh-demo")`.
+
 ```python
 import os
 from memoryh_store import MemoryEngine
