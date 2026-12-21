@@ -36,5 +36,5 @@ for file in "$deps"/scann-core/{NOTICE,LICENSE} "$deps"/scann-core/third_party/*
   cp "$file" "$out/licenses/${name%-src}-${file##*/}"
 done
 cp scripts/memoryh-server "$out/"
-cp scripts/fetch-models.sh "$out/scripts/"
+cp scripts/fetch-models.sh scripts/prepare-mlx.sh scripts/model_weights.py "$out/scripts/"
 cp docs/server.md "$out/QUICKSTART.md"

@@ -35,7 +35,7 @@ impl Backend {
                 .ort_lib
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("libonnxruntime.so"));
-            let models = memoryh::engine::EngineModels::load(enc, rerank, &ort, config.threads)?;
+            let models = config.inference.load(enc, rerank, &ort, config.threads)?;
             let engine =
                 memoryh::engine::MemoryEngine::open(&config.dir, config.options.clone(), models)?;
             return Ok(Self::Engine(Box::new(engine)));
