@@ -349,6 +349,16 @@ impl MemoryEngine {
         self.store.revision()
     }
 
+    /// Browse current records without invoking an encoder or reranker.
+    pub fn list(
+        &self,
+        filter: &crate::MemoryFilter,
+        after: &str,
+        limit: usize,
+    ) -> Result<(Vec<Record>, bool)> {
+        self.store.list(filter, after, limit)
+    }
+
     pub fn get(&self, key: &str) -> Result<Option<Record>> {
         self.store.get(key)
     }

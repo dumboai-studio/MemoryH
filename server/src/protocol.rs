@@ -1,8 +1,8 @@
 //! JSON-RPC dispatch shared by stdio and stateless Streamable HTTP.
 //! Handshake-based clients and request-scoped clients may use the same server.
 
-use super::{SERVER_NAME, SERVER_VERSION, Server, jsonrpc_error};
-use serde_json::{Value, json};
+use super::{SERVER_NAME, SERVER_VERSION, Server};
+use serde_json::{Map, Value, json};
 
 pub(super) const CURRENT: &str = "2026-07-28";
 pub(super) const VERSIONS: &[&str] = &[
@@ -142,5 +142,57 @@ impl Server {
             }
             Err((code, message)) => jsonrpc_error(id, code, &message),
         })
+    }
+}
+
+fn tool_ok(payload: Value) -> Value {
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": payload,
+    })
+}
+
+fn tool_error(message: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true,
+    })
+}
+
+pub(crate) fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+impl Server {
+    pub(crate) fn handle_tool_call(&self, params: Option<&Value>) -> Result<Value, (i64, String)> {
+        let params = params
+            .and_then(Value::as_object)
+            .ok_or_else(|| (-32602, "missing params object".to_owned()))?;
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing tool name".to_owned()))?;
+        let empty = Map::new();
+        let args = match params.get("arguments") {
+            None | Some(Value::Null) => &empty,
+            Some(Value::Object(map)) => map,
+            Some(_) => return Err((-32602, "tool arguments must be a JSON object".to_owned())),
+        };
+
+        match self.execute(name, args) {
+            Ok(payload) => Ok(tool_ok(payload)),
+            Err(crate::service::ServiceError::Unknown) => {
+                Err((-32602, format!("unknown tool: {name}")))
+            }
+            Err(err) => Ok(tool_error(&err.to_string())),
+        }
     }
 }

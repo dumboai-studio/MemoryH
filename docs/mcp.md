@@ -4,6 +4,8 @@
 
 ---
 
+应用可通过同一端口的 [REST API](server.md) 分页浏览、查询和编辑记忆，复用相同的 Bearer 令牌。
+
 ## 目录
 
 - [1. 运行模式与编译](#1-运行模式与编译)
@@ -22,14 +24,14 @@
 
 | 模式 | 编译命令 | 适用场景与行为 |
 | --- | --- | --- |
-| **Store 模式（默认，免模型）** | `cargo build --release --locked --features mcp --bin memoryh-mcp` | 毫秒级启动，提供 MVCC 存储、命名空间/标签过滤与实体继承 BM25 检索，在可写目录中暴露全部 9 个工具。 |
-| **MemoryEngine 模式（全链路语义）** | `cargo build --release --locked --features mcp,engine --bin memoryh-mcp` | 传入本地模型路径后启用稠密语义召回、证据窗重排、时间过滤（`question_date` / `as_of_ms`）与 4K 逐字 `DeliveryBlock`。 |
+| **Store 模式（默认，免模型）** | `cargo build --release --locked -p memoryh-server` | 毫秒级启动，提供 MVCC 存储、命名空间/标签过滤与实体继承 BM25 检索，在可写目录中暴露全部 9 个工具。 |
+| **MemoryEngine 模式（全链路语义）** | `cargo build --release --locked -p memoryh-server --features engine` | 传入本地模型路径后启用稠密语义召回、证据窗重排、时间过滤（`question_date` / `as_of_ms`）与 4K 逐字 `DeliveryBlock`。 |
 
 ### Store 模式打开已有 Engine 目录
 
 只要目标目录已绑定向量模型或包含已有向量，Store 模式会以**只读**方式打开该目录，仅暴露 `memory_get`、`memory_audit`、`memory_search` 和 `memory_recall`（关键词检索），避免免模型写入破坏既有向量空间。可通过 `memory_audit()` 返回的 `read_only` 字段确认当前状态。
 
-如需对已有 Engine 目录执行语义写入，请使用 `--features mcp,engine` 构建，并同时传入原模型对应的 `--encoder-dir` 与 `--reranker-dir`（仅传其一会阻止启动）。若早期写入已经缺失向量，请使用[重建工具](../examples/reindex.rs)按原始事务顺序重新编码到新目录，详见[跨后端 / 跨精度无损重编码迁移](deployment-and-routing.md#跨后端--跨精度无损重编码迁移)。
+如需对已有 Engine 目录执行语义写入，请使用 `-p memoryh-server --features engine` 构建，并同时传入原模型对应的 `--encoder-dir` 与 `--reranker-dir`（仅传其一会阻止启动）。若早期写入已经缺失向量，请使用[重建工具](../examples/reindex.rs)按原始事务顺序重新编码到新目录，详见[跨后端 / 跨精度无损重编码迁移](deployment-and-routing.md#跨后端--跨精度无损重编码迁移)。
 
 ---
 
@@ -42,7 +44,7 @@
 启动前先关闭占用同一数据目录的 stdio 进程；已有数据目录请沿用原来的 `--dir` 与 `--namespace`：
 
 ```sh
-cargo build --release --locked --features mcp --bin memoryh-mcp
+cargo build --release --locked -p memoryh-server
 export MEMORYH_MCP_TOKEN="$(openssl rand -hex 32)"
 target/release/memoryh-mcp --http 127.0.0.1:8787 \
   --dir "$HOME/.memoryh-local-agent" --namespace personal
@@ -93,7 +95,7 @@ claude mcp add memoryh -- \
 
 ### 启用全链路 `MemoryEngine` 模式
 
-使用 `--features mcp,engine` 编译后传入模型路径：
+使用 `-p memoryh-server --features engine` 编译后传入模型路径：
 
 ```json
 {

@@ -1,0 +1,116 @@
+//! Application HTTP API. The service owns validation, metadata and version checks.
+use crate::service::{Server, ServiceError};
+use axum::{
+    extract::Query,
+    http::{Method, StatusCode as Status, Uri},
+};
+use memoryh::Error;
+use percent_encoding::percent_decode_str;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    namespace: Option<String>,
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+fn list(server: &Server, uri: &Uri) -> Result<Value, ServiceError> {
+    let Query(page) =
+        Query::<Page>::try_from_uri(uri).map_err(|e| ServiceError::Invalid(e.to_string()))?;
+    server.list_memories(
+        page.namespace,
+        page.after.as_deref().unwrap_or(""),
+        page.limit.unwrap_or(50),
+    )
+}
+
+pub(super) fn matches(path: &str) -> bool {
+    path == "/memories" || path.starts_with("/memories/")
+}
+
+pub(super) fn dispatch(
+    server: &Server,
+    method: &Method,
+    uri: &Uri,
+    bytes: &[u8],
+) -> (Status, Option<Value>) {
+    let error = |status, message: &str| (status, Some(json!({"error": message})));
+    match execute(server, method, uri, bytes) {
+        Ok(value)
+            if value["found"] == false
+                || value["versions"].as_array().is_some_and(Vec::is_empty) =>
+        {
+            error(Status::NOT_FOUND, "memory not found")
+        }
+        Ok(value) if uri.path() == "/memories" && method == Method::POST => {
+            (Status::CREATED, Some(value))
+        }
+        Ok(value) => (Status::OK, Some(value)),
+        Err(e) => {
+            let status = match e {
+                ServiceError::Unknown => Status::NOT_FOUND,
+                ServiceError::ReadOnly => Status::FORBIDDEN,
+                ServiceError::Invalid(_) | ServiceError::Engine(Error::InvalidQuery(_)) => {
+                    Status::BAD_REQUEST
+                }
+                ServiceError::Engine(Error::Conflict(_)) => Status::CONFLICT,
+                ServiceError::Engine(_) => Status::INTERNAL_SERVER_ERROR,
+            };
+            error(status, &e.to_string())
+        }
+    }
+}
+
+fn execute(
+    server: &Server,
+    method: &Method,
+    uri: &Uri,
+    bytes: &[u8],
+) -> Result<Value, ServiceError> {
+    let path = uri.path();
+    if path == "/memories" && method == Method::GET {
+        return list(server, uri);
+    }
+    if uri.query().is_some() {
+        return Err(ServiceError::Invalid("unexpected query parameters".into()));
+    }
+    let mut args: Map<String, Value> = if method == Method::GET {
+        Map::new()
+    } else {
+        serde_json::from_slice(bytes).map_err(|e| ServiceError::Invalid(e.to_string()))?
+    };
+    let operation = match (method, path) {
+        (&Method::POST, "/memories") => "memory_put",
+        (&Method::POST, "/memories/search") => "memory_search",
+        _ => {
+            let segment = path
+                .strip_prefix("/memories/")
+                .ok_or(ServiceError::Unknown)?;
+            let history = segment.strip_suffix("/history");
+            let raw = history.unwrap_or(segment);
+            if raw.is_empty() || raw.contains('/') {
+                return Err(ServiceError::Unknown);
+            }
+            let key = percent_decode_str(raw)
+                .decode_utf8()
+                .map_err(|_| ServiceError::Invalid("key must be UTF-8".into()))?;
+            if args.insert("key".into(), json!(key)).is_some() {
+                return Err(ServiceError::Invalid("supply key in the path only".into()));
+            }
+            match (method, history.is_some()) {
+                (&Method::GET, true) => {
+                    args.insert("include_records".into(), Value::Bool(true));
+                    "memory_audit"
+                }
+                (&Method::GET, false) => "memory_get",
+                (&Method::PUT, false) => "memory_replace",
+                (&Method::DELETE, false) => "memory_retract",
+                _ => return Err(ServiceError::Unknown),
+            }
+        }
+    };
+    server.execute(operation, &args)
+}

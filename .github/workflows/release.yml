@@ -1,9 +1,13 @@
-name: Release MCP Store
+name: Release MemoryH server
 on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
       - 'scripts/release_*'
+      - 'scripts/memoryh-server'
+      - 'scripts/fetch-models.sh'
+      - 'scripts/build-scann.sh'
+      - 'server/**'
   push:
     tags:
       - 'v*-preview.*'
@@ -16,7 +20,7 @@ jobs:
   build:
     name: Build and smoke test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -37,13 +41,27 @@ jobs:
         run: |
           test "$(uname -m)" = "$ARCHITECTURE"
           rustup toolchain install 1.93.1 --profile minimal
-          cargo +1.93.1 build --locked --release --no-default-features --features mcp --bin memoryh-mcp
+          cargo +1.93.1 build --locked --release -p memoryh-server
       - name: Verify dependencies and package
         env:
           PLATFORM: ${{ matrix.platform }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
-        run: bash scripts/release_mcp_store.sh
+        run: bash scripts/release_server.sh store
+      - name: Build and exercise the standalone Engine
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          MEMORYH_BUILD_JOBS: 2
+        run: |
+          python3 -m venv "$RUNNER_TEMP/scann-build"
+          source "$RUNNER_TEMP/scann-build/bin/activate"
+          python -m pip install uv==0.13.7
+          export CC=clang CXX=clang++
+          bash scripts/build-scann.sh
+          cargo +1.93.1 build --locked --release -p memoryh-server --features engine
+          bash scripts/release_server.sh engine
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: memoryh-mcp-${{ matrix.platform }}
@@ -76,12 +94,13 @@ jobs:
           set -euo pipefail
           cd release-assets
           for platform in macos-arm64 linux-x86_64; do
-            package="memoryh-mcp-$TAG-$platform.tar.gz"
-            sha256sum -c "$package.sha256"
+            for build in memoryh-mcp memoryh-server; do
+              sha256sum -c "$build-$TAG-$platform.tar.gz.sha256"
+            done
           done
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 8
           cd ..
-          sed -e "s/@REVISION@/$REVISION/g" scripts/release_mcp_store_notes.md > release-notes.md
+          sed -e "s/@REVISION@/$REVISION/g" scripts/release_server_notes.md > release-notes.md
           gh release create "$TAG" release-assets/*.tar.gz release-assets/*.sha256 \
             --verify-tag --prerelease --latest=false \
-            --title "MemoryH MCP Store $TAG" --notes-file release-notes.md
+            --title "MemoryH Server $TAG" --notes-file release-notes.md

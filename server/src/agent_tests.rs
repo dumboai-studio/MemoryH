@@ -1,4 +1,10 @@
 use super::{tests::test_server, *};
+use crate::service::mutating_tool;
+use memoryh::{
+    Memory, MemoryFilter, MemoryMeta, Mutation, Options, SearchOptions, Store, VectorStorage,
+};
+use memoryh::{Query, SearchMethod};
+use serde_json::{Value, json};
 
 fn tool(server: &Server, name: &str, args: Value) -> Value {
     server

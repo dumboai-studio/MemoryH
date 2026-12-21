@@ -1,9 +1,7 @@
 //! High-level tools for agent hosts. Ordinary tags keep the context convention
 //! usable from every binding. Retry identity is scoped to the MCP directory.
-use super::{
-    Server, opt_bool, opt_str, opt_u64, req_str, resolve_namespace,
-    retry::{Precondition, Request, Reservation},
-};
+use crate::retry::{Precondition, Request, Reservation};
+use crate::service::{Server, opt_bool, opt_str, opt_u64, req_str, resolve_namespace};
 use memoryh::{Error, Memory, Mutation, Record};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -300,7 +298,7 @@ impl Server {
     }
 
     pub(super) fn tool_recall(&self, args: &Map<String, Value>) -> Result<Value, String> {
-        let top_k = super::search_limit(args)?;
+        let top_k = crate::service::search_limit(args)?;
         let budget = opt_u64(args, "max_chars")?.unwrap_or(4000);
         if !(1..=32768).contains(&budget) {
             return Err("max_chars must be between 1 and 32768".into());
@@ -321,14 +319,16 @@ impl Server {
         if let Some(tag) = project_tag.as_deref() {
             limits.push((tag, 2));
         }
-        let hits = self.search(
-            args,
-            top_k,
-            memoryh::TaggedContext {
-                recent: &limits,
-                exclude_tag: (!preferences).then_some(PREFERENCE),
-            },
-        )?;
+        let hits = self
+            .search(
+                args,
+                top_k,
+                memoryh::TaggedContext {
+                    recent: &limits,
+                    exclude_tag: (!preferences).then_some(PREFERENCE),
+                },
+            )
+            .map_err(|e| e.to_string())?;
         let mut candidates = Vec::new();
         let mut seen = BTreeSet::new();
         for (records, reason) in [(&hits.ranked, "query"), (&hits.background, "background")] {

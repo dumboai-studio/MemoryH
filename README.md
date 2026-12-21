@@ -163,14 +163,16 @@ Measured on an **Apple M4 (16 GiB)**:
 
 ## Quick Start
 
-> **Prerequisites:** Rust **1.89+**; Python **3.12+** and [uv](https://docs.astral.sh/uv/) for Python bindings or the `engine` feature.
+For a standalone install, see the [MemoryH Server guide](docs/server.md). The Engine archive runs local embeddings and reranking and exposes both MCP and a REST API on one port. Download the model weights once with `./memoryh-server setup`.
+
+Building from source requires Rust **1.89+**. For the Python bindings use Python **3.12+** and [uv](https://docs.astral.sh/uv/).
 
 ### 1. MCP Server (AI Agents)
 
 Install `memoryh-mcp` and connect it to Claude Code in two commands — zero models required out of the box:
 
 ```sh
-cargo install --git https://github.com/elloray/MemoryH.git --locked --features mcp --bin memoryh-mcp
+cargo install --git https://github.com/elloray/MemoryH.git --locked memoryh-server --bin memoryh-mcp
 claude mcp add memoryh -- memoryh-mcp --dir ~/.memoryh --namespace personal
 ```
 
@@ -234,10 +236,10 @@ uv run --script examples/mcp_agent.py recall "release checklist" --project memor
 <details>
 <summary>Enable full semantic <code>MemoryEngine</code> mode in MCP</summary>
 
-Build with `--features mcp,engine` and pass local model directories to enable dense recall, reranking, temporal filtering, and 4K verbatim evidence blocks:
+Build with `-p memoryh-server --features engine` and pass local model directories to enable dense recall, reranking, temporal filtering, and 4K verbatim evidence blocks:
 
 ```sh
-cargo build --release --locked --features mcp,engine --bin memoryh-mcp
+cargo build --release --locked -p memoryh-server --features engine
 ```
 
 ```json

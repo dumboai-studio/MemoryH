@@ -18,6 +18,14 @@ use crate::{Result, Store};
 use crate::storage::binding::{BUILTIN, CUSTOM, LEGACY};
 pub(super) use crate::storage::binding::{MODEL_MARKER, MPS_MARKER, Q8_MARKER};
 
+fn enabled(name: &str) -> Result<bool> {
+    match std::env::var(name).as_deref() {
+        Ok("0") => Ok(false),
+        Ok("1") | Err(std::env::VarError::NotPresent) => Ok(true),
+        _ => Err(inference_error(format!("{name} must be 0 or 1"))),
+    }
+}
+
 /// Resident models can be shared by multiple store handles.
 #[derive(Clone)]
 pub struct EngineModels {
@@ -30,6 +38,7 @@ pub struct EngineModels {
     pub(super) recall: RecallOptions,
     pub(super) recompute: RecomputeOptions,
     derived_views: Option<bool>,
+    pub(super) plan_queries: bool,
     pub(super) aspect_limit: usize,
     pub(super) yuanbao: bool,
     pub(super) card_tokenizer: Option<yuanbao::CardTokenizer>,
@@ -78,11 +87,7 @@ impl EngineModels {
         if let Some(enabled) = self.derived_views {
             return Ok(enabled);
         }
-        match std::env::var("MEMORYH_DERIVED_VIEWS").as_deref() {
-            Ok("0") => Ok(false),
-            Ok("1") | Err(std::env::VarError::NotPresent) => Ok(true),
-            _ => Err(inference_error("MEMORYH_DERIVED_VIEWS must be 0 or 1")),
-        }
+        enabled("MEMORYH_DERIVED_VIEWS")
     }
 
     pub fn with_recompute_options(mut self, options: RecomputeOptions) -> Self {
@@ -274,6 +279,7 @@ impl EngineModels {
             recall: RecallOptions::default(),
             recompute: recompute_from_env()?,
             derived_views: None,
+            plan_queries: enabled("MEMORYH_QUERY_PLANNING")?,
             aspect_limit: positive_setting(
                 "MEMORYH_ASPECT_CANDIDATES",
                 if yuanbao { 16 } else { 40 },
