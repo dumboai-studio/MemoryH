@@ -1045,6 +1045,7 @@ dependencies = [
  "pyo3",
  "pythonize",
  "rayon",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -1052,6 +1053,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokenizers",
+ "toml",
  "unicode-normalization",
  "unicode-segmentation",
  "ureq",
@@ -1073,7 +1075,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "toml",
 ]
 
 [[package]]

@@ -7,8 +7,6 @@ use memoryh::{
     SearchOptions, SharedStore, Store, Version,
 };
 use serde_json::{Map, Value};
-#[cfg(feature = "engine")]
-use std::path::PathBuf;
 
 pub(crate) struct SearchHits {
     pub(crate) ranked: Vec<Record>,
@@ -30,12 +28,8 @@ pub(crate) enum Backend {
 impl Backend {
     pub(crate) fn open(config: &Config) -> memoryh::Result<Self> {
         #[cfg(feature = "engine")]
-        if let (Some(enc), Some(rerank)) = (&config.encoder_dir, &config.reranker_dir) {
-            let ort = config
-                .ort_lib
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("libonnxruntime.so"));
-            let models = config.inference.load(enc, rerank, &ort, config.threads)?;
+        if let Some(configured) = &config.models {
+            let models = configured.load(config.threads)?;
             let engine =
                 memoryh::engine::MemoryEngine::open(&config.dir, config.options.clone(), models)?;
             return Ok(Self::Engine(Box::new(engine)));

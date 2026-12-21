@@ -1,5 +1,6 @@
 //! Local Qwen semantic recall, independent keyword recall and cross-encoder reranking.
 mod adapters;
+mod config;
 mod context_vectors;
 mod delivery;
 mod distilled;
@@ -31,6 +32,7 @@ pub use adapters::{
     EmbeddingAdapter, FP16_MARKER, HttpEmbeddingAdapter, HttpRerankAdapter, RerankAdapter,
     RerankBatch, RerankDialect, ScoreCalibration,
 };
+pub use config::ModelConfig;
 pub use delivery::DeliveryBlock;
 pub use distilled::{DistilledKind, DistilledMeta, FacetDomain};
 pub use encoder::DenseEncoder;

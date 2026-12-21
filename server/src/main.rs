@@ -3,8 +3,6 @@ mod agent;
 mod backend;
 mod config;
 mod http;
-#[cfg(feature = "engine")]
-mod inference;
 mod protocol;
 mod retry;
 mod schema;

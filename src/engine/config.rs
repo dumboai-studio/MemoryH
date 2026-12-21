@@ -1,9 +1,9 @@
-//! Optional per-role overrides for the Engine. Omitted roles keep the native
-//! environment-based resolution used by EngineModels::load_with_adapters.
-use memoryh::{
-    Error, Result,
-    engine::{EngineModels, HttpEmbeddingAdapter, HttpRerankAdapter, RerankDialect},
+//! Shared model selection for embedded SDKs and the server.
+use super::{
+    EmbeddingAdapter, EngineModels, HttpEmbeddingAdapter, HttpRerankAdapter, RerankAdapter,
+    RerankDialect,
 };
+use crate::{Error, Result};
 use serde::Deserialize;
 use std::{
     env,
@@ -17,7 +17,7 @@ const MINILM: &str = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1";
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Inference {
+struct Roles {
     embedding: Option<Role>,
     rerank: Option<Role>,
 }
@@ -40,8 +40,8 @@ enum Backend {
     Http,
 }
 
-impl Inference {
-    pub fn read(path: &Path) -> std::result::Result<Self, String> {
+impl Roles {
+    fn read(path: &Path) -> std::result::Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut config: Self =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -91,51 +91,100 @@ impl Inference {
         }
         Ok(config)
     }
+}
 
-    pub fn dirs(
-        &self,
+/// Model paths and per-role selections, validated before opening a store.
+pub struct ModelConfig {
+    roles: Roles,
+    encoder: PathBuf,
+    reranker: PathBuf,
+    runtime: PathBuf,
+}
+
+impl EngineModels {
+    /// Load the same models as the server from an explicit file, MEMORYH_CONFIG,
+    /// ~/.memoryh/models.toml, or the existing model directory environment variables.
+    /// Explicit files must exist. For store-only access use [crate::Store] instead.
+    pub fn from_config(path: Option<&Path>, threads: usize) -> Result<Self> {
+        ModelConfig::resolve(path, None, None, None)?
+            .ok_or_else(|| {
+                Error::Embedding("no model configuration or model directories found".into())
+            })?
+            .load(threads)
+    }
+}
+
+impl ModelConfig {
+    /// Resolve model configuration with optional directory and ONNX runtime overrides.
+    /// Returns None only when neither a config file nor model directories are set.
+    pub fn resolve(
+        path: Option<&Path>,
         encoder: Option<PathBuf>,
-        ranker: Option<PathBuf>,
-    ) -> (Option<PathBuf>, Option<PathBuf>) {
-        let root = model_root();
-        let configured = self.embedding.is_some() || self.rerank.is_some();
-        let resolve = |cli: Option<PathBuf>, role: &Option<Role>, env_name, subdir| {
+        reranker: Option<PathBuf>,
+        runtime: Option<PathBuf>,
+    ) -> Result<Option<Self>> {
+        let path = config_path(path)?;
+        let roles = path
+            .as_deref()
+            .map(Roles::read)
+            .transpose()
+            .map_err(Error::Embedding)?
+            .unwrap_or_default();
+        let root = path.as_ref().and_then(|_| model_root());
+        let resolve = |explicit: Option<PathBuf>, role: &Option<Role>, env_name, subdir| {
             let setting = match role {
                 Some(role) => role.dir.clone(),
                 None => env::var_os(env_name).map(PathBuf::from),
             };
-            cli.or(setting)
-                .or_else(|| root.as_ref().filter(|_| configured).map(|p| p.join(subdir)))
+            explicit
+                .or(setting)
+                .or_else(|| root.as_ref().map(|p| p.join(subdir)))
         };
-        (
-            resolve(encoder, &self.embedding, "MEMORYH_ENCODER_DIR", "qwen"),
-            resolve(
-                ranker,
-                &self.rerank,
-                "MEMORYH_RERANKER_DIR",
-                if self
-                    .rerank
-                    .as_ref()
-                    .is_some_and(|r| r.model == YUANBAO || r.backend == Backend::Http)
-                {
-                    "yuanbao"
-                } else {
-                    "reranker"
-                },
-            ),
-        )
+        let encoder = resolve(encoder, &roles.embedding, "MEMORYH_ENCODER_DIR", "qwen");
+        let rank_dir = if roles
+            .rerank
+            .as_ref()
+            .is_some_and(|r| r.model == YUANBAO || r.backend == Backend::Http)
+        {
+            "yuanbao"
+        } else {
+            "reranker"
+        };
+        let reranker = resolve(reranker, &roles.rerank, "MEMORYH_RERANKER_DIR", rank_dir);
+        let runtime = runtime
+            .or_else(|| env::var_os("ONNX_RUNTIME_LIB").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("libonnxruntime.so"));
+        if runtime.as_os_str().is_empty() {
+            return Err(Error::Embedding(
+                "ONNX runtime path must not be empty".into(),
+            ));
+        }
+        match (encoder, reranker) {
+            (None, None) if path.is_none() => Ok(None),
+            (Some(encoder), Some(reranker))
+                if !encoder.as_os_str().is_empty() && !reranker.as_os_str().is_empty() =>
+            {
+                Ok(Some(Self {
+                    roles,
+                    encoder,
+                    reranker,
+                    runtime,
+                }))
+            }
+            _ => Err(Error::Embedding(
+                "Engine mode requires both encoder and reranker directories".into(),
+            )),
+        }
     }
 
-    pub fn load(
-        &self,
-        enc: &Path,
-        rank: &Path,
-        ort: &Path,
-        threads: usize,
-    ) -> Result<EngineModels> {
+    /// Load both roles once. Clone the returned models to share them across stores.
+    pub fn load(&self, threads: usize) -> Result<EngineModels> {
+        let roles = &self.roles;
+        let enc = self.encoder.as_path();
+        let rank = self.reranker.as_path();
         for (role, vars) in [
             (
-                &self.embedding,
+                &roles.embedding,
                 &[
                     "MEMORYH_EMBED_BASE_URL",
                     "MEMORYH_EMBED_MODEL",
@@ -146,7 +195,7 @@ impl Inference {
                 ][..],
             ),
             (
-                &self.rerank,
+                &roles.rerank,
                 &[
                     "MEMORYH_RERANK_BASE_URL",
                     "MEMORYH_RERANK_MODEL",
@@ -164,7 +213,7 @@ impl Inference {
                 )));
             }
         }
-        if let Some(role) = &self.rerank
+        if let Some(role) = &roles.rerank
             && role.backend == Backend::Onnx
             && rank.join("yuanbao.onnx").try_exists()? != (role.model == YUANBAO)
         {
@@ -174,28 +223,30 @@ impl Inference {
             )));
         }
 
-        let mut embedding: Option<Arc<dyn memoryh::engine::EmbeddingAdapter>> = None;
-        let mut rerank: Option<Arc<dyn memoryh::engine::RerankAdapter>> = None;
+        let mut embedding: Option<Arc<dyn EmbeddingAdapter>> = None;
+        let mut rerank: Option<Arc<dyn RerankAdapter>> = None;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let mlx =
                 |role: &Option<Role>| role.as_ref().is_some_and(|r| r.backend == Backend::Mlx);
-            let e = mlx(&self.embedding).then_some(enc);
-            let r = mlx(&self.rerank).then_some(rank);
+            let e = mlx(&roles.embedding).then_some(enc);
+            let r = mlx(&roles.rerank).then_some(rank);
             if e.is_some() || r.is_some() {
-                let python = env::var_os("MEMORYH_MLX_PYTHON")
+                let lib = env::var_os("MEMORYH_MLX_LIB")
                     .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .or_else(|| model_root().map(|p| p.join("mlx/bin/python")))
+                    .or_else(|| model_root().map(|p| p.join("mlx-native/libmemoryh-mlx-ffi.dylib")))
+                    .filter(|path| path.is_file())
                     .ok_or_else(|| {
-                        Error::Embedding("set MEMORYH_MLX_PYTHON or MEMORYH_MODEL_DIR".into())
+                        Error::Embedding(
+                            "run scripts/prepare-mlx.sh or memoryh-server setup mlx, or set MEMORYH_MLX_LIB".into(),
+                        )
                     })?;
-                let local = memoryh::engine::mlx::load(&python, e, r)?;
+                let local = super::mlx::load(&lib, e, r)?;
                 embedding = local.embedding;
                 rerank = local.rerank;
             }
         }
-        if let Some(role) = &self.embedding
+        if let Some(role) = &roles.embedding
             && let Some(url) = &role.base_url
         {
             embedding = Some(Arc::new(HttpEmbeddingAdapter::new(
@@ -204,7 +255,7 @@ impl Inference {
                 env::var("MEMORYH_EMBED_API_KEY").ok().as_deref(),
             )?));
         }
-        if let Some(role) = &self.rerank
+        if let Some(role) = &roles.rerank
             && let Some(url) = &role.base_url
         {
             rerank = Some(Arc::new(HttpRerankAdapter::new(
@@ -215,8 +266,25 @@ impl Inference {
                 rank,
             )?));
         }
-        EngineModels::load_with_adapters(enc, rank, ort, threads, None, embedding, rerank)
+        EngineModels::load_with_adapters(enc, rank, &self.runtime, threads, None, embedding, rerank)
     }
+}
+
+fn config_path(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+    if let Some(path) = explicit
+        .map(Path::to_owned)
+        .or_else(|| env::var_os("MEMORYH_CONFIG").map(PathBuf::from))
+    {
+        return Ok(Some(path));
+    }
+    let Some(home) = env::home_dir().filter(|dir| dir.is_absolute()) else {
+        return Ok(None);
+    };
+    let path = home.join(".memoryh/models.toml");
+    let exists = path
+        .try_exists()
+        .map_err(|e| Error::Embedding(format!("{}: {e}", path.display())))?;
+    Ok(exists.then_some(path))
 }
 
 fn model_root() -> Option<PathBuf> {
@@ -251,14 +319,14 @@ mod tests {
             ),
         )
         .unwrap();
-        let config = Inference::read(&path).unwrap();
         let override_dir = tmp.path().join("override");
-        assert_eq!(
-            config.dirs(None, Some(override_dir.clone())),
-            (Some(tmp.path().join("weights")), Some(override_dir))
-        );
+        let config = ModelConfig::resolve(Some(&path), None, Some(override_dir.clone()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.encoder, tmp.path().join("weights"));
+        assert_eq!(config.reranker, override_dir);
         assert!(matches!(
-            config.rerank.unwrap().dialect,
+            config.roles.rerank.unwrap().dialect,
             Some(RerankDialect::RerankScore)
         ));
     }
@@ -285,7 +353,7 @@ model = "missing endpoint""#
         ] {
             let file = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(file.path(), body).unwrap();
-            assert!(Inference::read(file.path()).is_err());
+            assert!(Roles::read(file.path()).is_err());
         }
     }
 
@@ -304,7 +372,7 @@ model = "{YUANBAO}""#
             ),
         )
         .unwrap();
-        let selected = Inference::read(file.path());
+        let selected = Roles::read(file.path());
         assert_eq!(
             selected.is_ok(),
             cfg!(all(target_os = "macos", target_arch = "aarch64"))
