@@ -10,6 +10,8 @@ mod ggml;
 mod hop;
 mod inventory;
 pub mod llm;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod mlx;
 mod models;
 mod probe;
 mod ranking;

@@ -35,6 +35,71 @@ Use a new directory or reopen a compatible Engine store with its original
 embedding model and storage settings. Changing the embedding space requires
 reindexing. Store mode opens model-bound data read-only.
 
+## Choose models locally
+
+The Engine accepts `--config FILE` or `MEMORYH_CONFIG`. Choose the embedding
+and reranking backends separately. MCP and REST clients use the same requests
+for every backend.
+
+On an Apple Silicon Mac with `uv` installed, run `./memoryh-server setup mlx`
+once. It creates a private Python 3.12 environment under the model root, installs
+MLX and MLX-LM and verifies the original BF16 weights (about 2.2 GiB). Save
+this as `models.toml`.
+
+```toml
+[embedding]
+backend = "mlx"
+model = "Qwen/Qwen3-Embedding-0.6B"
+
+[rerank]
+backend = "mlx"
+model = "Yuanbao-Search/Yuanbao-Reranker-0.6B"
+```
+
+```sh
+export MEMORYH_MCP_TOKEN="$(openssl rand -hex 32)"
+./memoryh-server --config models.toml --dir "$HOME/.memoryh-mlx" --http 127.0.0.1:8787
+```
+
+Both roles share one local child process managed by the Engine. Inference
+works offline. No additional port or application callback is needed.
+`MEMORYH_MLX_PYTHON` can point to an existing compatible interpreter.
+When using the raw Engine binary, set `MEMORYH_QUERY_PLANNING=0` and
+`MEMORYH_DERIVED_VIEWS=0` for a standalone installation.
+
+- `mlx` supports the two models above in their respective roles.
+- `onnx` supports the same model IDs with prepared ONNX weights. For MiniLM,
+  use `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` in `[rerank]`.
+  `./memoryh-server setup` installs the default ONNX pair (Qwen and MiniLM).
+- `http` requires `base_url` and `model`. Use the standard Qwen embedding ID
+  for the FP16 space. For other embedding spaces, omit the embedding section
+  and use the existing HTTP environment settings. Reranking accepts
+  `dialect = "vllm_completions"` (default), `"sglang"` or `"rerank_score"`.
+  Keep credentials in `MEMORYH_EMBED_API_KEY` and `MEMORYH_RERANK_API_KEY`.
+
+For example, keep the MLX embedding section and replace the reranker with
+a service returning binary relevance probabilities.
+
+```toml
+[rerank]
+backend = "http"
+model = "my-reranker"
+base_url = "http://127.0.0.1:8080/v1"
+dialect = "rerank_score"
+```
+
+An omitted role keeps its environment settings and local defaults. Avoid
+setting two backends for the same role. Each section can set `dir` relative
+to the TOML file. Defaults under the model root are `qwen`, `yuanbao` and
+`reranker` (MiniLM). Command-line directory flags take precedence.
+
+The MLX encoder uses the embedding space
+`qwen3-embedding-0.6b-mlx-bf16-standalone-v1`. Existing stores with this
+binding can reuse their vectors. Changing only the reranker leaves them
+intact. When moving from a different embedding space (including ONNX INT8
+or GGML Q8), re-encode the original records into a new directory before
+switching. The Engine rejects incompatible bindings on open.
+
 ## Connect both clients
 
 Give the same token to both clients. Send the header

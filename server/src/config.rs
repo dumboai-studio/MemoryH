@@ -8,6 +8,8 @@ pub(crate) struct Config {
     pub(crate) options: Options,
     pub(crate) default_namespace: Option<String>,
     #[cfg(feature = "engine")]
+    pub(crate) inference: crate::inference::Inference,
+    #[cfg(feature = "engine")]
     pub(crate) encoder_dir: Option<PathBuf>,
     #[cfg(feature = "engine")]
     pub(crate) reranker_dir: Option<PathBuf>,
@@ -50,6 +52,8 @@ impl Config {
         let mut vector_storage = None;
         let mut default_namespace = None;
 
+        #[cfg(feature = "engine")]
+        let mut config = None;
         #[cfg(feature = "engine")]
         let mut encoder_dir = None;
         #[cfg(feature = "engine")]
@@ -106,6 +110,10 @@ impl Config {
                     default_namespace = Some(ns);
                 }
                 #[cfg(feature = "engine")]
+                "--config" => {
+                    config = Some(PathBuf::from(next_value(&mut iter, "--config")?));
+                }
+                #[cfg(feature = "engine")]
                 "--encoder-dir" => {
                     encoder_dir = Some(PathBuf::from(next_value(&mut iter, "--encoder-dir")?));
                 }
@@ -158,11 +166,15 @@ impl Config {
         };
 
         #[cfg(feature = "engine")]
-        let encoder_dir =
-            encoder_dir.or_else(|| env::var_os("MEMORYH_ENCODER_DIR").map(PathBuf::from));
+        let config = config.or_else(|| env::var_os("MEMORYH_CONFIG").map(PathBuf::from));
         #[cfg(feature = "engine")]
-        let reranker_dir =
-            reranker_dir.or_else(|| env::var_os("MEMORYH_RERANKER_DIR").map(PathBuf::from));
+        let inference = config
+            .as_deref()
+            .map(crate::inference::Inference::read)
+            .transpose()?
+            .unwrap_or_default();
+        #[cfg(feature = "engine")]
+        let (encoder_dir, reranker_dir) = inference.dirs(encoder_dir, reranker_dir);
         #[cfg(feature = "engine")]
         let ort_lib = match ort_lib {
             Some(path) => {
@@ -182,13 +194,14 @@ impl Config {
 
         #[cfg(feature = "engine")]
         match (&encoder_dir, &reranker_dir) {
-            (None, None) => {}
+            (None, None) if config.is_none() => {}
             (Some(enc), Some(rank))
                 if !enc.as_os_str().is_empty() && !rank.as_os_str().is_empty() => {}
             _ => return Err("Engine mode requires both --encoder-dir and --reranker-dir".into()),
         }
         #[cfg(not(feature = "engine"))]
-        if env::var_os("MEMORYH_ENCODER_DIR").is_some()
+        if env::var_os("MEMORYH_CONFIG").is_some()
+            || env::var_os("MEMORYH_ENCODER_DIR").is_some()
             || env::var_os("MEMORYH_RERANKER_DIR").is_some()
         {
             return Err("model paths require a binary built with --features mcp,engine".into());
@@ -199,6 +212,8 @@ impl Config {
             dir,
             options,
             default_namespace,
+            #[cfg(feature = "engine")]
+            inference,
             #[cfg(feature = "engine")]
             encoder_dir,
             #[cfg(feature = "engine")]
@@ -246,6 +261,7 @@ Options:
     #[cfg(feature = "engine")]
     eprintln!(
         "\
+  --config <FILE>        TOML inference settings (env: MEMORYH_CONFIG)
   --encoder-dir <DIR>    Qwen embedding model directory (env: MEMORYH_ENCODER_DIR)
   --reranker-dir <DIR>   Yuanbao/MiniLM reranker directory (env: MEMORYH_RERANKER_DIR)
   --ort-lib <PATH>       ONNX Runtime shared library path (env: ONNX_RUNTIME_LIB)

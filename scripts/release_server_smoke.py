@@ -1,4 +1,4 @@
-"""Black-box test of an unpacked Engine archive. The server has no Python dependency."""
+"""Black-box test of an unpacked Engine archive. Optional server arguments follow the binary."""
 import http.client
 import json
 import os
@@ -76,7 +76,7 @@ def exercise(port):
 with tempfile.TemporaryDirectory() as home:
     env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": home,
            "MEMORYH_MODEL_DIR": os.environ["MEMORYH_MODEL_DIR"], "MEMORYH_MCP_TOKEN": "smoke"}
-    cmd = [str(pathlib.Path(sys.argv[1]).resolve()), "--http", "127.0.0.1:0", "--namespace", "demo"]
+    cmd = [str(pathlib.Path(sys.argv[1]).resolve()), *sys.argv[2:], "--http", "127.0.0.1:0", "--namespace", "demo"]
     log = pathlib.Path(home, "server.log")
     with log.open("wb") as errors, subprocess.Popen(cmd, env=env, cwd=home, stderr=errors) as proc:
         try:

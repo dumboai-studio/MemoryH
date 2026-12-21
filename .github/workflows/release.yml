@@ -6,6 +6,9 @@ on:
       - 'scripts/release_*'
       - 'scripts/memoryh-server'
       - 'scripts/fetch-models.sh'
+      - 'scripts/prepare-mlx.sh'
+      - 'scripts/model_weights.py'
+      - 'src/engine/mlx.*'
       - 'scripts/build-scann.sh'
       - 'server/**'
   push:

@@ -317,7 +317,8 @@ impl EmbeddingAdapter for HttpEmbeddingAdapter {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RerankDialect {
     VllmCompletions,
     Sglang,
@@ -460,6 +461,31 @@ impl HttpRerankAdapter {
         Ok(out)
     }
 }
+pub(super) fn score_pairs(
+    adapter: &dyn RerankAdapter,
+    instruction: &str,
+    pairs: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Vec<f32>> {
+    let indices: Vec<_> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(q, _))| (q, i))
+        .collect();
+    adapter.score_batch(
+        instruction,
+        RerankBatch {
+            pairs: &indices,
+            document: &|i| pairs[i].1,
+            cache: None,
+            keywords: &[],
+            extra_windows: &std::cell::Cell::new(0),
+            whole_documents: &std::cell::Cell::default(),
+        },
+        timeout,
+    )
+}
+
 impl RerankAdapter for HttpRerankAdapter {
     fn calibration(&self) -> Option<ScoreCalibration> {
         Some(ScoreCalibration::LogOdds)
@@ -479,23 +505,7 @@ impl RerankAdapter for HttpRerankAdapter {
         pairs: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<Vec<f32>> {
-        let indices: Vec<_> = pairs
-            .iter()
-            .enumerate()
-            .map(|(i, &(q, _))| (q, i))
-            .collect();
-        self.score_batch(
-            instruction,
-            RerankBatch {
-                pairs: &indices,
-                document: &|i| pairs[i].1,
-                cache: None,
-                keywords: &[],
-                extra_windows: &std::cell::Cell::new(0),
-                whole_documents: &std::cell::Cell::default(),
-            },
-            timeout,
-        )
+        score_pairs(self, instruction, pairs, timeout)
     }
     fn score_batch(
         &self,

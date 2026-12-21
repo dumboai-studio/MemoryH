@@ -95,6 +95,8 @@ claude mcp add memoryh -- \
 
 ### 启用全链路 `MemoryEngine` 模式
 
+Apple Silicon Mac 可在解压后的 Engine 目录执行 `./memoryh-server setup mlx`，然后通过 `--config models.toml` 分别配置向量模型和重排模型。详见[本地模型配置及向量复用条件](server.md#choose-models-locally)。MCP 工具参数保持不变。
+
 使用 `-p memoryh-server --features engine` 编译后传入模型路径：
 
 ```json

@@ -2,8 +2,6 @@
 import hashlib
 from pathlib import Path
 
-from huggingface_hub import hf_hub_download, try_to_load_from_cache
-
 MODEL = "Yuanbao-Search/Yuanbao-Reranker-0.6B"
 REVISION = "0101299a7937a016848d8d55b092f6e31cfa312d"
 
@@ -35,6 +33,8 @@ def matches(path, digest):
 
 
 def prepare_source(stage, preferred, model=MODEL, revision=REVISION, hashes=SOURCE_HASHES):
+    from huggingface_hub import hf_hub_download, try_to_load_from_cache
+
     for name, digest in hashes.items():
         local = preferred / name if preferred else None
         if local is None or not matches(local, digest):

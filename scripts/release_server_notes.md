@@ -5,6 +5,8 @@ Choose the archive for your platform and verify its SHA-256 checksum.
 - **memoryh-server** includes the engine, ONNX Runtime and ScaNN. Run
   `./memoryh-server setup` once to fetch Qwen3 and MiniLM weights, then
   `./memoryh-server --http 127.0.0.1:8787 --dir ~/.memoryh --namespace demo`.
+  Apple Silicon users can opt into MLX with `setup mlx` and a local
+  `--config models.toml` as described in `QUICKSTART.md`.
 - **memoryh-mcp** provides a smaller keyword-only Store for users who need no models.
   Start `./memoryh-mcp` with the same arguments.
 

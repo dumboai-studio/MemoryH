@@ -98,7 +98,7 @@ struct EmbeddingSession {
 }
 
 impl DenseEncoder {
-    fn tokenizer(dir: &Path) -> Result<(Tokenizer, u32)> {
+    pub(super) fn tokenizer(dir: &Path) -> Result<(Tokenizer, u32)> {
         let mut tokenizer =
             Tokenizer::from_file(dir.join("tokenizer.json")).map_err(inference_error)?;
         let pad = "<|endoftext|>";

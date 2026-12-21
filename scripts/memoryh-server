@@ -4,12 +4,17 @@ set -euo pipefail
 base="$(cd "$(dirname "$0")" && pwd)"
 models="${MEMORYH_MODEL_DIR:-$HOME/.cache/memoryh/models}"
 if [[ "${1:-}" == setup ]]; then
-  exec bash "$base/scripts/fetch-models.sh" "$models" minilm
+  case "${2:-onnx}" in
+    mlx) exec bash "$base/scripts/prepare-mlx.sh" "$models" ;;
+    onnx) exec bash "$base/scripts/fetch-models.sh" "$models" minilm ;;
+    *) echo "Usage: $0 setup [onnx|mlx]" >&2; exit 2 ;;
+  esac
 fi
 case "$(uname -s)" in
   Darwin) ext=dylib ;;
   Linux) ext=so ;;
 esac
+export MEMORYH_MODEL_DIR="$models"
 export ONNX_RUNTIME_LIB="${ONNX_RUNTIME_LIB:-$base/lib/libonnxruntime.$ext}"
 export MEMORYH_SCANN_LIB="${MEMORYH_SCANN_LIB:-$base/lib/libscann_core.$ext}"
 export MEMORYH_ENCODER_DIR="${MEMORYH_ENCODER_DIR:-$models/qwen}"
