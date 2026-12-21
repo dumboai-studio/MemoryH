@@ -163,14 +163,16 @@ Cleaned 各行均使用对应数据集的 470 道非拒答题，但检索配置�
 
 ## 快速开始
 
-> **环境要求：** Rust **1.89+**；Python 绑定或 `engine` 特性需 Python **3.12+** 与 [uv](https://docs.astral.sh/uv/)。
+需要同时接入 Agent 和应用时，可以使用[独立 Server 安装包](docs/server.md)。解压后执行 `./memoryh-server setup` 下载模型，即可在本地完成向量检索和重排。同一端口的 `/mcp` 和 `/memories` 共用模型和数据。
+
+从源码构建需要 Rust **1.89+**。使用 Python 绑定还需 Python **3.12+** 和 [uv](https://docs.astral.sh/uv/)。
 
 ### 1. MCP 服务（AI Agent 接入）
 
 两条命令即可安装 `memoryh-mcp` 并接入 Claude Code，默认零模型开箱即用：
 
 ```sh
-cargo install --git https://github.com/elloray/MemoryH.git --locked --features mcp --bin memoryh-mcp
+cargo install --git https://github.com/elloray/MemoryH.git --locked memoryh-server --bin memoryh-mcp
 claude mcp add memoryh -- memoryh-mcp --dir ~/.memoryh --namespace personal
 ```
 
@@ -234,10 +236,10 @@ uv run --script examples/mcp_agent.py recall "发布前检查" --project memoryh
 <details>
 <summary>展开查看：在 MCP 中启用全链路语义 <code>MemoryEngine</code> 模式</summary>
 
-使用 `--features mcp,engine` 编译并传入本地模型目录，即可开启语义召回、证据重排、时间过滤与 4K 逐字证据块：
+使用 `-p memoryh-server --features engine` 编译并传入本地模型目录，即可开启语义召回、证据重排、时间过滤与 4K 逐字证据块：
 
 ```sh
-cargo build --release --locked --features mcp,engine --bin memoryh-mcp
+cargo build --release --locked -p memoryh-server --features engine
 ```
 
 ```json

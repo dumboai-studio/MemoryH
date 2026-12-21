@@ -1,9 +1,10 @@
 //! Durable request identities for memory_remember. The main WAL is authoritative
 //! for commits. A reservation pins the intended CAS before the encoder runs,
 //! including a no-op's original ID, without adding a revision to the user's data.
-use super::{Memory, Mutation, Options, Record, SharedStore, Store, opt_str};
+use crate::service::opt_str;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use memoryh::migration::REQUESTS;
+use memoryh::{Memory, Mutation, Options, Record, SharedStore, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};

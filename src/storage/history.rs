@@ -244,6 +244,20 @@ pub(crate) struct Heads {
     tables: im::Vector<Arc<Table>>,
 }
 impl Heads {
+    /// Logical keys and candidate IDs. Sealed tables can include retired
+    /// versions, so the caller must check visibility in the same snapshot.
+    pub(super) fn candidates(&self) -> impl Iterator<Item = (&str, &str)> {
+        let sealed = self
+            .tables
+            .iter()
+            .flat_map(|table| table.edits())
+            .filter_map(|(key, id, _)| Some((key, id?)));
+        self.tail
+            .iter()
+            .filter_map(|(key, id)| Some((key.as_str(), id.as_deref()?)))
+            .chain(sealed)
+    }
+
     pub(super) fn tail_edits(&self, locations: &Locations, revision: u64) -> Vec<Edit> {
         self.tail
             .iter()

@@ -27,11 +27,18 @@ if [[ "$REF_TYPE" == tag ]]; then
 else
   version="ci-$(git rev-parse --short HEAD)"
 fi
-package="memoryh-mcp-$version-$PLATFORM"
+case "$1" in
+  store) package="memoryh-mcp-$version-$PLATFORM" ;;
+  engine) package="memoryh-server-$version-$PLATFORM" ;;
+  *) echo "Expected store or engine" >&2; exit 1 ;;
+esac
 scratch="$(mktemp -d)"
 trap 'rm -r "$scratch"' EXIT
 mkdir -p "dist" "$scratch/$package" "$scratch/unpacked"
 cp "$binary" LICENSE "$scratch/$package/"
+if [[ "$1" == engine ]]; then
+  bash scripts/release_engine.sh "$scratch/$package"
+else
 cat > "$scratch/$package/QUICKSTART.txt" <<'DOC'
 MemoryH MCP Store preview
 After extracting, configure your MCP client with the absolute path to the
@@ -43,6 +50,7 @@ old record ID still returns Tuesday. No local compiler, model or API key
 is required for the Store server. The Engine build is separate.
 https://github.com/elloray/MemoryH
 DOC
+fi
 tar -C "$scratch" -czf "dist/$package.tar.gz" "$package"
 (
   cd dist
@@ -50,4 +58,10 @@ tar -C "$scratch" -czf "dist/$package.tar.gz" "$package"
   shasum -a 256 -c "$package.tar.gz.sha256"
 )
 tar -xzf "dist/$package.tar.gz" -C "$scratch/unpacked"
-python3 scripts/release_mcp_smoke.py "$scratch/unpacked/$package/memoryh-mcp"
+if [[ "$1" == engine ]]; then
+  export MEMORYH_MODEL_DIR="${MEMORYH_MODEL_DIR:-$PWD/target/memoryh-models}"
+  "$scratch/unpacked/$package/memoryh-server" setup
+  python3 scripts/release_server_smoke.py "$scratch/unpacked/$package/memoryh-server"
+else
+  python3 scripts/release_mcp_smoke.py "$scratch/unpacked/$package/memoryh-mcp"
+fi

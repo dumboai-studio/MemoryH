@@ -66,6 +66,17 @@ fn start(dir: &Path) -> Service {
 
 impl Service {
     fn send(&self, method: &str, host: &str, headers: &str, body: &str) -> (u16, String) {
+        self.request(method, "/mcp", host, headers, body)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        host: &str,
+        headers: &str,
+        body: &str,
+    ) -> (u16, String) {
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -73,7 +84,7 @@ impl Service {
         // A header-only rejection can close the socket before write_fmt's
         // separate body write. Submit each small test request as a unit.
         let request = format!(
-            "{method} /mcp HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(request.as_bytes()).unwrap();
@@ -181,6 +192,43 @@ fn http_checks_route_origin_auth_and_version_before_mutation() {
     assert_eq!(success.0, 200);
     assert_eq!(success.1["result"]["resultType"], "complete");
     assert_eq!(success.1["result"]["structuredContent"]["revision"], 1);
+}
+
+#[test]
+fn rest_pages_use_logical_keys_across_checkpoints_and_mcp_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path());
+    let path = "/memories?namespace=demo&limit=1";
+    assert_eq!(s.request("GET", path, &s.addr, "", "").0, 401);
+    for (key, ns) in [("a", "demo"), ("b", "other"), ("c", "demo"), ("d", "demo")] {
+        let args = json!({"id":key, "key":key, "body":"old", "namespace":ns, "standalone":true});
+        assert_eq!(
+            s.request("POST", "/memories", &s.addr, AUTH, &args.to_string())
+                .0,
+            201
+        );
+    }
+    assert!(s.tool("compact", json!({"rotate_active":true}))["structuredContent"].is_object());
+    s.tool("retract", json!({"key":"c","expected_id":"c"}));
+    let edited = s.tool("replace", json!({"key":"a","expected_id":"a","body":"new"}));
+    let stale = r#"{"expected_id":"a","body":"late"}"#;
+    assert_eq!(s.request("PUT", "/memories/a", &s.addr, AUTH, stale).0, 409);
+    drop(s);
+
+    let s = start(dir.path());
+    let page = |path: &str| {
+        let (status, body) = s.request("GET", path, &s.addr, AUTH, "");
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let first = page(path);
+    assert_eq!(first["records"][0]["id"], edited["structuredContent"]["id"]);
+    assert_eq!(first["records"][0]["body"], "new");
+    assert_eq!(first["next_after"], "a");
+    let last = page(&format!("{path}&after=a"));
+    assert_eq!(last["records"][0]["key"], "d");
+    assert_eq!(last["next_after"], Value::Null);
+    assert_eq!(page("/memories/a/history")["versions"][0]["id"], "a");
 }
 
 #[test]

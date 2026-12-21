@@ -1,6 +1,6 @@
 //! Opportunistic group commit. The first waiting caller writes on behalf of
 //! its peers. A lone caller never waits for a timer or a background thread.
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use super::format::encode_batch_with_storage;
@@ -297,6 +297,40 @@ impl SharedStore {
 
     pub fn get_by_id(&self, id: &str) -> Result<Option<Record>> {
         self.pin_layout().get_by_id(id)
+    }
+
+    /// Active records ordered by logical key, strictly after `after`, and whether
+    /// more matched. Each page uses one snapshot.
+    pub fn list(
+        &self,
+        filter: &crate::MemoryFilter,
+        after: &str,
+        limit: usize,
+    ) -> Result<(Vec<Record>, bool)> {
+        if limit == 0 {
+            return Err(Error::InvalidQuery("page size must be positive".into()));
+        }
+        let (heads, retrieval) = {
+            let guard = self.inner.committed.read().unwrap();
+            let snapshot = guard.as_ref().ok_or(Error::RecoveryRequired)?;
+            (snapshot.heads.clone(), snapshot.retrieval.clone())
+        };
+        // Retrieval keys encode namespace and session coordinates. Use the
+        // original keys for paging and the live index for visibility and scope.
+        let mut page = BTreeSet::new();
+        let mut more = false;
+        for (key, id) in heads.candidates() {
+            if key <= after || !retrieval.matches_filter(id, filter) {
+                continue;
+            }
+            page.insert((key, id));
+            if page.len() > limit {
+                page.pop_last();
+                more = true;
+            }
+        }
+        let ids: Vec<_> = page.into_iter().map(|(_, id)| id.to_owned()).collect();
+        Ok((self.recalled_records(&ids)?, more))
     }
 
     pub fn retrieve(

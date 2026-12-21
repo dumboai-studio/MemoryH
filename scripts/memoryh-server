@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Entrypoint for the unpacked Engine archive. Weights live outside the release.
+set -euo pipefail
+base="$(cd "$(dirname "$0")" && pwd)"
+models="${MEMORYH_MODEL_DIR:-$HOME/.cache/memoryh/models}"
+if [[ "${1:-}" == setup ]]; then
+  exec bash "$base/scripts/fetch-models.sh" "$models" minilm
+fi
+case "$(uname -s)" in
+  Darwin) ext=dylib ;;
+  Linux) ext=so ;;
+esac
+export ONNX_RUNTIME_LIB="${ONNX_RUNTIME_LIB:-$base/lib/libonnxruntime.$ext}"
+export MEMORYH_SCANN_LIB="${MEMORYH_SCANN_LIB:-$base/lib/libscann_core.$ext}"
+export MEMORYH_ENCODER_DIR="${MEMORYH_ENCODER_DIR:-$models/qwen}"
+export MEMORYH_RERANKER_DIR="${MEMORYH_RERANKER_DIR:-$models/reranker}"
+# A standalone install has no text-generation service listening on port 8080.
+if [[ -z "${MEMORYH_SPLITTER_ADDR:-}${MEMORYH_LLM_BASE_URL:-}${MEMORYH_REASONER_BASE_URL:-}${MEMORYH_PLAN_BASE_URL:-}" ]]; then
+  export MEMORYH_QUERY_PLANNING="${MEMORYH_QUERY_PLANNING:-0}"
+fi
+export MEMORYH_DERIVED_VIEWS="${MEMORYH_DERIVED_VIEWS:-0}"
+exec "$base/memoryh-mcp" "$@"

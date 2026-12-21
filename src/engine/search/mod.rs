@@ -72,6 +72,27 @@ pub(super) fn run(
     let mut scoring = ScoreStats::default();
     let mut memo = scorer::ScoreMemo::default();
     let asked_k = k.unwrap_or(TOP_K);
+    if !engine.models.plan_queries {
+        let (vectors, encode) = encode_whole()?;
+        return probe::whole_question(
+            engine,
+            read,
+            question,
+            asked_k,
+            probe::WholeQuestionWork {
+                vector: Some(&vectors[0]),
+                probe: None,
+                scoring,
+                memo,
+            },
+            SearchProfile {
+                evidence_mode: mode,
+                encode,
+                distilled_through_revision: read.side.through_revision,
+                ..Default::default()
+            },
+        );
+    }
     let ((planned, split), encoded, probe) = std::thread::scope(|scope| {
         let task = scope.spawn(|| {
             let now = Instant::now();
@@ -98,7 +119,7 @@ pub(super) fn run(
     let mut plan = match planned {
         Ok(plan) => plan,
         Err(error) => {
-            return probe::planner_fallback(
+            return probe::whole_question(
                 engine,
                 read,
                 question,

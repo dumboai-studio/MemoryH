@@ -107,8 +107,8 @@ pub(super) struct WholeQuestionWork<'a> {
     pub memo: scorer::ScoreMemo,
 }
 
-/// Keep independent recall and scoring services available during a planner outage.
-pub(super) fn planner_fallback(
+/// Search the original question when planning is disabled or unavailable.
+pub(super) fn whole_question(
     engine: &MemoryEngine,
     read: &distilled::ReadSnapshot,
     question: &str,
@@ -186,10 +186,14 @@ pub(super) fn planner_fallback(
         &admitted,
         &mut scoring,
         &mut memo,
-    )
-    .ok();
-    profile.probe_accepted = scored.is_some() && scoring.memo_hits > 0;
-    let scores = scored.unwrap_or_default();
+    );
+    // Preserve best-effort retrieval during a planner outage. A deliberately
+    // unplanned query still requires the configured reranker to work.
+    let scores = match scored {
+        Err(_) if profile.planner_fallback.is_some() => Vec::new(),
+        result => result?,
+    };
+    profile.probe_accepted = !scores.is_empty() && scoring.memo_hits > 0;
     profile.first_pass_rerank_calls =
         usize::from(profile.probe_pairs > 0) + usize::from(scoring.pairs > profile.probe_pairs);
     let scores: HashMap<_, _> = records

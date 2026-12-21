@@ -1,5 +1,4 @@
-//! Stateless Streamable HTTP. A single shared backend owns the directory lock.
-//! MCP permits one JSON reply per POST. We offer no unsolicited SSE stream.
+//! Shared HTTP listener, local access checks, request limits and response lifetimes.
 use std::{
     borrow::Cow,
     env,
@@ -17,18 +16,17 @@ use axum::{
     http::{HeaderMap, Method, StatusCode as Status, header},
     response::{IntoResponse, Response},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
-#[path = "transport.rs"]
+mod mcp;
+mod rest;
 mod transport;
 
-use super::{SERVER_NAME, Server, jsonrpc_error, protocol};
+use super::{SERVER_NAME, Server};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 16;
@@ -276,22 +274,25 @@ async fn endpoint(State(service): State<Arc<Service>>, request: Request) -> Resp
     if !service.local(headers) {
         return Status::FORBIDDEN.into_response();
     }
-    if parts.uri.path() != "/mcp" {
+    let is_mcp = parts.uri.path() == "/mcp";
+    if !is_mcp && !rest::matches(parts.uri.path()) {
         return Status::NOT_FOUND.into_response();
     }
     if !service.authorized(headers) {
         return (Status::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
     }
-    if parts.method != Method::POST {
+    if is_mcp && parts.method != Method::POST {
         return (Status::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response();
     }
-    if !single(headers, "content-type").is_some_and(|v| {
-        v.split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .eq_ignore_ascii_case("application/json")
-    }) {
+    if parts.method != Method::GET
+        && !single(headers, "content-type").is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+    {
         return Status::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
     if !accepts_json(headers) {
@@ -311,7 +312,11 @@ async fn endpoint(State(service): State<Arc<Service>>, request: Request) -> Resp
     // Keep the permit in the worker even if its client disconnects while
     // writing the WAL, then transfer it to the pending response.
     tokio::task::spawn_blocking(move || {
-        let (status, reply) = dispatch(&service.server, &parts.headers, &bytes);
+        let (status, reply) = if is_mcp {
+            mcp::dispatch(&service.server, &parts.headers, &bytes)
+        } else {
+            rest::dispatch(&service.server, &parts.method, &parts.uri, &bytes)
+        };
         match reply {
             Some(reply) => {
                 let Ok(bytes) = serde_json::to_vec(&reply) else {
@@ -336,96 +341,6 @@ async fn endpoint(State(service): State<Arc<Service>>, request: Request) -> Resp
     })
     .await
     .unwrap_or_else(|_| Status::INTERNAL_SERVER_ERROR.into_response())
-}
-
-fn name_matches(value: &str, name: &str) -> bool {
-    match value
-        .strip_prefix("=?base64?")
-        .and_then(|s| s.strip_suffix("?="))
-    {
-        Some(encoded) => STANDARD
-            .decode(encoded)
-            .is_ok_and(|bytes| bytes == name.as_bytes()),
-        None => value == name,
-    }
-}
-
-fn dispatch(server: &Server, headers: &HeaderMap, bytes: &[u8]) -> (Status, Option<Value>) {
-    let Ok(req) = serde_json::from_slice::<Value>(bytes) else {
-        return (
-            Status::BAD_REQUEST,
-            Some(jsonrpc_error(Value::Null, -32700, "parse error")),
-        );
-    };
-    let version = single(headers, "mcp-protocol-version");
-    let body_version = protocol::version(&req);
-    let method = req.get("method").and_then(Value::as_str);
-    let is_rpc_2 = req.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
-    let id_field = req.get("id");
-    let is_response = is_rpc_2
-        && method.is_none()
-        && id_field.is_some_and(protocol::valid_id)
-        && (req.get("result").is_some() ^ req.get("error").is_some());
-    let is_notification = is_rpc_2 && method.is_some() && id_field.is_none();
-    let no_reply = is_response || is_notification;
-    let id = protocol::response_id(&req);
-
-    if headers.contains_key("mcp-protocol-version") && version.is_none() {
-        return (
-            Status::BAD_REQUEST,
-            (!no_reply).then(|| jsonrpc_error(id, -32020, "MCP header mismatch")),
-        );
-    }
-    if let Some(v) = [version, body_version]
-        .into_iter()
-        .flatten()
-        .find(|v| !protocol::VERSIONS.contains(v))
-    {
-        return (
-            Status::BAD_REQUEST,
-            (!no_reply).then(|| protocol::unsupported(id, v)),
-        );
-    }
-
-    let modern = version == Some(protocol::CURRENT)
-        || body_version.is_some()
-        || method == Some("server/discover");
-    let name = match method {
-        Some("tools/call" | "prompts/get") => req["params"]["name"].as_str(),
-        Some("resources/read") => req["params"]["uri"].as_str(),
-        _ => None,
-    };
-    let version_ok = if no_reply {
-        body_version.is_none() || version == body_version
-    } else {
-        !modern || (version.is_some() && version == body_version)
-    };
-    let method_ok = if is_response {
-        !headers.contains_key("mcp-method")
-    } else {
-        (!headers.contains_key("mcp-method") && (!modern || is_notification))
-            || (method.is_some() && single(headers, "mcp-method") == method)
-    };
-    let name_ok = (!headers.contains_key("mcp-name") && (!modern || no_reply || name.is_none()))
-        || single(headers, "mcp-name")
-            .zip(name)
-            .is_some_and(|(v, n)| name_matches(v, n));
-    if !version_ok || !method_ok || !name_ok {
-        return (
-            Status::BAD_REQUEST,
-            (!no_reply).then(|| jsonrpc_error(id, -32020, "MCP header mismatch")),
-        );
-    }
-    let Some(reply) = server.handle_request(&req) else {
-        return (Status::ACCEPTED, None);
-    };
-    let status = match reply["error"]["code"].as_i64() {
-        Some(-32600 | -32700 | -32022) => Status::BAD_REQUEST,
-        Some(-32601) if modern => Status::NOT_FOUND,
-        Some(-32602) if modern => Status::BAD_REQUEST,
-        _ => Status::OK,
-    };
-    (status, Some(reply))
 }
 
 #[cfg(test)]
@@ -502,7 +417,8 @@ async fn stalled_bodies_keep_capacity_until_disconnect_or_write_timeout() {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use serde_json::json;
+    use crate::protocol;
+    use serde_json::{Value, json};
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -519,7 +435,7 @@ mod unit_tests {
     fn dispatch_handles_modern_notifications_responses_versions_and_invalid_ids() {
         let (_dir, server) = super::super::tests::test_server(None);
         let send = |hdrs: &[(&str, &str)], body: Value| {
-            dispatch(&server, &headers(hdrs), body.to_string().as_bytes())
+            mcp::dispatch(&server, &headers(hdrs), body.to_string().as_bytes())
         };
 
         // 2026-07-28 notifications without params._meta return 202 with empty body.
