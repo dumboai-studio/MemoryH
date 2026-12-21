@@ -1,5 +1,4 @@
 use super::{tests::test_server, *};
-use crate::service::mutating_tool;
 use memoryh::{
     Memory, MemoryFilter, MemoryMeta, Mutation, Options, SearchOptions, Store, VectorStorage,
 };
@@ -522,7 +521,6 @@ fn store_opens_model_bound_directories_read_only_even_before_the_first_vector() 
             None,
         );
         assert_eq!(run(&s, "audit", json!({}))["read_only"], true);
-        assert_eq!(s.tools.len(), 4);
         let hello = s
             .handle_request(&json!({
                 "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{}
@@ -531,12 +529,24 @@ fn store_opens_model_bound_directories_read_only_even_before_the_first_vector() 
         let instructions = hello["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("read-only"));
         assert!(!instructions.contains("memory_remember"));
+        let list = s
+            .handle_request(&json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}))
+            .unwrap();
+        let mut names: Vec<_> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
         assert_eq!(
-            s.tools
-                .iter()
-                .filter(|t| mutating_tool(t["name"].as_str().unwrap()))
-                .count(),
-            0
+            names,
+            [
+                "memory_audit",
+                "memory_get",
+                "memory_recall",
+                "memory_search"
+            ]
         );
         let key = "project.demo.recipe";
         for (name, args) in [

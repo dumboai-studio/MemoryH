@@ -3,7 +3,6 @@ use crate::{
     agent,
     backend::{Backend, SearchHits},
     retry,
-    schema::tool_definitions,
 };
 use memoryh::{
     CompactionOptions, CompactionStats, Memory, MemoryFilter, MemoryMeta, Mutation, Record,
@@ -41,17 +40,58 @@ static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct Server {
     pub(crate) requests: retry::Requests,
     pub(crate) backend: Backend,
-    pub(crate) tools: Vec<Value>,
     pub(crate) dir: PathBuf,
     pub(crate) vector_storage: VectorStorage,
     pub(crate) default_namespace: Option<String>,
 }
 
-pub(crate) fn mutating_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "memory_remember" | "memory_put" | "memory_replace" | "memory_retract" | "memory_compact"
-    )
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Put,
+    Replace,
+    Retract,
+    Search,
+    Get,
+    Audit,
+    Remember,
+    Recall,
+    Compact,
+}
+
+impl Operation {
+    pub(crate) fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::Put | Self::Replace | Self::Retract | Self::Remember | Self::Compact
+        )
+    }
+
+    // Never silently ignore a misspelled scope or version precondition.
+    fn accepts(self, field: &str) -> bool {
+        match self {
+            Self::Put | Self::Replace | Self::Remember => match field {
+                "key" | "body" | "source" | "namespace" | "tags" | "session_id" | "turn_index"
+                | "standalone" | "role" | "timestamp_ms" | "entities" => true,
+                "id" => !matches!(self, Self::Remember),
+                "expected_id" => !matches!(self, Self::Put),
+                "request_id" => matches!(self, Self::Remember),
+                _ => false,
+            },
+            Self::Search | Self::Recall => match field {
+                "query" | "top_k" | "namespace" | "tags" | "question_date" | "as_of_ms"
+                | "hybrid" => true,
+                "project" | "include_preferences" | "max_chars" => matches!(self, Self::Recall),
+                _ => false,
+            },
+            Self::Retract => matches!(field, "key" | "expected_id"),
+            Self::Get => matches!(field, "key" | "id" | "revision"),
+            Self::Audit => matches!(field, "key" | "include_records"),
+            Self::Compact => matches!(
+                field,
+                "compact_vectors" | "keep_recent_fp32" | "rotate_active" | "archive_keep_recent"
+            ),
+        }
+    }
 }
 
 impl Server {
@@ -61,13 +101,8 @@ impl Server {
         vector_storage: VectorStorage,
         default_namespace: Option<String>,
     ) -> Self {
-        let mut tools = tool_definitions(backend.mode_name() == "engine");
-        if backend.read_only() {
-            tools.retain(|t| !mutating_tool(t["name"].as_str().unwrap()));
-        }
         Self {
             requests: Default::default(),
-            tools,
             backend,
             dir,
             vector_storage,
@@ -77,43 +112,27 @@ impl Server {
 
     pub(crate) fn execute(
         &self,
-        name: &str,
+        operation: Operation,
         args: &Map<String, Value>,
     ) -> Result<Value, ServiceError> {
-        if self.backend.read_only() && mutating_tool(name) {
+        if self.backend.read_only() && operation.writes() {
             return Err(ServiceError::ReadOnly);
         }
-        // A misspelt precondition or scope must not silently turn into a
-        // different operation. Use the same backend-specific schema clients see.
-        if let Some(schema) = self
-            .tools
-            .iter()
-            .find(|t| t["name"] == name)
-            .map(|t| &t["inputSchema"])
-            && let Some((field, _)) = args.iter().find(|(field, value)| {
-                let field = field.as_str();
-                schema["properties"].get(field).is_none()
-                    && !(matches!(name, "memory_search" | "memory_recall")
-                        && matches!(field, "as_of_ms" | "question_date" | "hybrid")
-                        && value.is_null())
-            })
-        {
+        if let Some(field) = args.keys().find(|field| !operation.accepts(field)) {
             return Err(ServiceError::Invalid(format!(
-                "unsupported parameter `{field}` for {name} in {} mode",
-                self.backend.mode_name()
+                "unsupported parameter `{field}`"
             )));
         }
-        match name {
-            "memory_remember" => self.tool_remember(args).map_err(Into::into),
-            "memory_recall" => self.tool_recall(args).map_err(Into::into),
-            "memory_put" => self.put_memory(args),
-            "memory_replace" => self.replace_memory(args),
-            "memory_retract" => self.retract_memory(args),
-            "memory_search" => self.search_memory(args),
-            "memory_get" => self.get_memory(args),
-            "memory_audit" => self.audit_memory(args),
-            "memory_compact" => self.tool_compact(args).map_err(Into::into),
-            _ => Err(ServiceError::Unknown),
+        match operation {
+            Operation::Remember => self.tool_remember(args).map_err(Into::into),
+            Operation::Recall => self.tool_recall(args).map_err(Into::into),
+            Operation::Put => self.put_memory(args),
+            Operation::Replace => self.replace_memory(args),
+            Operation::Retract => self.retract_memory(args),
+            Operation::Search => self.search_memory(args),
+            Operation::Get => self.get_memory(args),
+            Operation::Audit => self.audit_memory(args),
+            Operation::Compact => self.tool_compact(args).map_err(Into::into),
         }
     }
 

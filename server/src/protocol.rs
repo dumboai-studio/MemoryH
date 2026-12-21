@@ -2,6 +2,7 @@
 //! Handshake-based clients and request-scoped clients may use the same server.
 
 use super::{SERVER_NAME, SERVER_VERSION, Server};
+use crate::{schema::tool_definitions, service::Operation};
 use serde_json::{Map, Value, json};
 
 pub(super) const CURRENT: &str = "2026-07-28";
@@ -56,6 +57,21 @@ fn initialize(params: Option<&Value>, instructions: &str) -> Value {
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": info(),
         "instructions": instructions,
+    })
+}
+
+fn tool_operation(name: &str) -> Option<Operation> {
+    Some(match name {
+        "memory_remember" => Operation::Remember,
+        "memory_recall" => Operation::Recall,
+        "memory_put" => Operation::Put,
+        "memory_replace" => Operation::Replace,
+        "memory_retract" => Operation::Retract,
+        "memory_search" => Operation::Search,
+        "memory_get" => Operation::Get,
+        "memory_audit" => Operation::Audit,
+        "memory_compact" => Operation::Compact,
+        _ => return None,
     })
 }
 
@@ -128,7 +144,15 @@ impl Server {
                 "instructions": instructions,
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": self.tools})),
+            "tools/list" => {
+                let mut tools = tool_definitions(self.backend.mode_name() == "engine");
+                if self.backend.read_only() {
+                    tools.retain(|t| {
+                        tool_operation(t["name"].as_str().unwrap()).is_some_and(|op| !op.writes())
+                    });
+                }
+                Ok(json!({"tools": tools}))
+            }
             "tools/call" => self.handle_tool_call(params),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -187,11 +211,10 @@ impl Server {
             Some(_) => return Err((-32602, "tool arguments must be a JSON object".to_owned())),
         };
 
-        match self.execute(name, args) {
+        let operation =
+            tool_operation(name).ok_or_else(|| (-32602, format!("unknown tool: {name}")))?;
+        match self.execute(operation, args) {
             Ok(payload) => Ok(tool_ok(payload)),
-            Err(crate::service::ServiceError::Unknown) => {
-                Err((-32602, format!("unknown tool: {name}")))
-            }
             Err(err) => Ok(tool_error(&err.to_string())),
         }
     }

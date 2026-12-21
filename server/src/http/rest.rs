@@ -1,5 +1,5 @@
 //! Application HTTP API. The service owns validation, metadata and version checks.
-use crate::service::{Server, ServiceError};
+use crate::service::{Operation, Server, ServiceError};
 use axum::{
     extract::Query,
     http::{Method, StatusCode as Status, Uri},
@@ -83,8 +83,8 @@ fn execute(
         serde_json::from_slice(bytes).map_err(|e| ServiceError::Invalid(e.to_string()))?
     };
     let operation = match (method, path) {
-        (&Method::POST, "/memories") => "memory_put",
-        (&Method::POST, "/memories/search") => "memory_search",
+        (&Method::POST, "/memories") => Operation::Put,
+        (&Method::POST, "/memories/search") => Operation::Search,
         _ => {
             let segment = path
                 .strip_prefix("/memories/")
@@ -103,11 +103,11 @@ fn execute(
             match (method, history.is_some()) {
                 (&Method::GET, true) => {
                     args.insert("include_records".into(), Value::Bool(true));
-                    "memory_audit"
+                    Operation::Audit
                 }
-                (&Method::GET, false) => "memory_get",
-                (&Method::PUT, false) => "memory_replace",
-                (&Method::DELETE, false) => "memory_retract",
+                (&Method::GET, false) => Operation::Get,
+                (&Method::PUT, false) => Operation::Replace,
+                (&Method::DELETE, false) => Operation::Retract,
                 _ => return Err(ServiceError::Unknown),
             }
         }
