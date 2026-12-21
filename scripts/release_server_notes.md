@@ -5,8 +5,9 @@ Choose the archive for your platform and verify its SHA-256 checksum.
 - **memoryh-server** includes the engine, ONNX Runtime and ScaNN. Run
   `./memoryh-server setup` once to fetch Qwen3 and MiniLM weights, then
   `./memoryh-server --http 127.0.0.1:8787 --dir ~/.memoryh --namespace demo`.
-  Apple Silicon users can opt into MLX with `setup mlx` and the local
-  `~/.memoryh/models.toml` file described in `QUICKSTART.md`.
+  On Apple Silicon (macOS 15+), MLX runs in the Engine process without Python.
+  Run `./memoryh-server setup mlx` even when upgrading from the previous MLX
+  backend. The BF16 weights, vectors and `~/.memoryh/models.toml` are reusable.
 - **memoryh-mcp** provides a smaller keyword-only Store for users who need no models.
   Start `./memoryh-mcp` with the same arguments.
 

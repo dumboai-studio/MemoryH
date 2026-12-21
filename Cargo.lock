@@ -1045,6 +1045,7 @@ dependencies = [
  "pyo3",
  "pythonize",
  "rayon",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

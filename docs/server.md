@@ -43,10 +43,13 @@ of the data directory selected by `--dir`. To use a different file, set
 If no file is specified and the default file is absent, existing settings
 continue to apply. An invalid file or a missing explicit path stops startup.
 
-On an Apple Silicon Mac with `uv` installed, run `./memoryh-server setup mlx`
-once. It creates a private Python 3.12 environment under the model root, installs
-MLX and MLX-LM and verifies the original BF16 weights (about 2.2 GiB). Save
-the following in `~/.memoryh/models.toml` (create `~/.memoryh` if needed).
+On Apple Silicon with macOS 15 or later, run `./memoryh-server setup mlx`.
+It installs the native MLX runtime and Metal kernels for the host OS in
+`mlx-native` under the model root, and verifies the original BF16 weights
+(about 2.2 GiB). The release needs no Python, uv or compiler. Repeat setup
+when upgrading the server or moving to a new macOS generation. Existing
+verified weights are reused. Save the following in `~/.memoryh/models.toml`
+(create `~/.memoryh` if needed).
 
 ```toml
 [embedding]
@@ -63,9 +66,14 @@ export MEMORYH_MCP_TOKEN="$(openssl rand -hex 32)"
 ./memoryh-server --dir "$HOME/.memoryh-mlx" --http 127.0.0.1:8787
 ```
 
-Both roles share one local child process managed by the Engine. Inference
-works offline. No additional port or application callback is needed.
-`MEMORYH_MLX_PYTHON` can point to an existing compatible interpreter.
+Both roles run offline in the Engine process. Setup extracts only native
+libraries and Metal kernels from the checksum-pinned MLX Metal archive.
+If upgrading from the Python backend, run setup once before starting the
+new binary. The previous virtual environment can remain in place.
+
+From a source checkout, `bash scripts/prepare-mlx.sh` also builds the adapter
+with the Xcode command line tools. To load a custom build, set
+`MEMORYH_MLX_LIB` to the adapter dylib alongside its native runtime.
 When using the raw Engine binary, set `MEMORYH_QUERY_PLANNING=0` and
 `MEMORYH_DERIVED_VIEWS=0` for a standalone installation.
 

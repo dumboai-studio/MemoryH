@@ -17,7 +17,7 @@ description = "An embedded store and retrieval engine for versioned memories"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-engine = ["inference", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate", "dep:unicode-segmentation"]
+engine = ["inference", "dep:ring", "dep:rayon", "dep:ureq", "dep:serde_json", "dep:libloading", "dep:time", "dep:url", "dep:httpdate", "dep:unicode-segmentation"]
 inference = ["dep:ort", "dep:tokenizers"]
 # Keep the existing feature for consumers of the MCP migration APIs.
 mcp = ["dep:serde_json"]
@@ -52,6 +52,10 @@ elsa = "1.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+# Use the Engine's existing hardware-accelerated TLS digest for MLX checkpoint verification.
+ring = { version = "0.17", optional = true }
 
 [dev-dependencies]
 fastrand = "2"

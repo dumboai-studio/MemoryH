@@ -36,5 +36,10 @@ for file in "$deps"/scann-core/{NOTICE,LICENSE} "$deps"/scann-core/third_party/*
   cp "$file" "$out/licenses/${name%-src}-${file##*/}"
 done
 cp scripts/memoryh-server "$out/"
-cp scripts/fetch-models.sh scripts/prepare-mlx.sh scripts/model_weights.py "$out/scripts/"
+cp scripts/fetch-models.sh scripts/prepare-mlx.sh scripts/model-weights.sha256 "$out/scripts/"
+if [[ "$PLATFORM" == macos-arm64 ]]; then
+    bash scripts/prepare-mlx.sh target --sdk
+    bash scripts/build-mlx.sh target/mlx-native/mlx "$out/lib"
+    cp target/mlx-native/LICENSE "$out/licenses/mlx-LICENSE"
+fi
 cp docs/server.md "$out/QUICKSTART.md"

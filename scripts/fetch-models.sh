@@ -6,8 +6,8 @@ canonical="$repo_dir/target/memoryh-models"
 root=${1:-"$canonical"}
 ranker=${2:-yuanbao}
 case "$ranker" in
-    yuanbao|minilm) ;;
-    *) echo "Usage: $0 [MODEL_ROOT] [yuanbao|minilm]" >&2; exit 2 ;;
+    yuanbao|minilm|mlx) ;;
+    *) echo "Usage: $0 [MODEL_ROOT] [yuanbao|minilm|mlx]" >&2; exit 2 ;;
 esac
 mkdir -p "$root/qwen"
 fetch() {
@@ -37,6 +37,19 @@ fetch() {
     fi
 }
 hf=https://huggingface.co
+if [[ "$ranker" == mlx ]]; then
+    mkdir -p "$root/yuanbao"
+    while read -r digest file; do
+        case "$file" in
+            qwen/*) source=Qwen/Qwen3-Embedding-0.6B/resolve/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3 ;;
+            yuanbao/*) source=Yuanbao-Search/Yuanbao-Reranker-0.6B/resolve/0101299a7937a016848d8d55b092f6e31cfa312d ;;
+            *) exit 1 ;;
+        esac
+        fetch "$hf/$source/${file#*/}" "$digest" "$root/$file"
+    done < "$repo_dir/scripts/model-weights.sha256"
+    echo "Verified MLX checkpoints in $root"
+    exit 0
+fi
 if [[ -z "${MEMORYH_EMBED_BASE_URL:-}" ]]; then
     fetch "$hf/onnx-community/Qwen3-Embedding-0.6B-ONNX/resolve/c25a394dd583836952667c12f008335071b3f43d/onnx/model_int8.onnx" 6d0ea863f78b4a84afa3c7fcba1ec341572b5e28121aef77b7092b1dfdf679c7 "$root/qwen/model_int8.onnx"
 fi

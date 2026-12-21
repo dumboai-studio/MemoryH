@@ -183,14 +183,16 @@ impl Inference {
             let e = mlx(&self.embedding).then_some(enc);
             let r = mlx(&self.rerank).then_some(rank);
             if e.is_some() || r.is_some() {
-                let python = env::var_os("MEMORYH_MLX_PYTHON")
+                let lib = env::var_os("MEMORYH_MLX_LIB")
                     .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .or_else(|| model_root().map(|p| p.join("mlx/bin/python")))
+                    .or_else(|| model_root().map(|p| p.join("mlx-native/libmemoryh-mlx-ffi.dylib")))
+                    .filter(|path| path.is_file())
                     .ok_or_else(|| {
-                        Error::Embedding("set MEMORYH_MLX_PYTHON or MEMORYH_MODEL_DIR".into())
+                        Error::Embedding(
+                            "run memoryh-server setup mlx or set MEMORYH_MLX_LIB".into(),
+                        )
                     })?;
-                let local = memoryh::engine::mlx::load(&python, e, r)?;
+                let local = memoryh::engine::mlx::load(&lib, e, r)?;
                 embedding = local.embedding;
                 rerank = local.rerank;
             }
