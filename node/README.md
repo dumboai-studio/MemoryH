@@ -4,14 +4,14 @@ Use MemoryH in a Node.js process through Node-API. The addon runs storage, infer
 
 ## Install
 
-Use Node.js 20 or later. Once the first npm release is available, install it with `npm install memoryh-node`. To try an unpublished build, download the `memoryh-node` artifact from the [Node.js SDK workflow](https://github.com/elloray/MemoryH/actions/workflows/node.yml), unzip it and run `npm install ./memoryh-node-0.1.0.tgz` with the actual filename.
+Use Node.js 20 or later. Once the first npm release is available, install it with `npm install memoryh`. To try an unpublished build, download the `memoryh` artifact from the [Node.js SDK workflow](https://github.com/elloray/MemoryH/actions/workflows/node.yml), unzip it and run `npm install ./memoryh-0.1.0.tgz` with the actual filename.
 
 One npm archive contains the native modules for macOS and Linux (glibc, built on Ubuntu 22.04), each on ARM64 and x64. Node loads the module matching its own platform and CPU architecture. Installation needs no compiler, install scripts or extra binary downloads. For semantic retrieval, install the model runtimes and weights separately. Native MLX requires Apple Silicon.
 
 ## Use
 
 ```js
-import { MemoryH } from 'memoryh-node'
+import { MemoryH } from 'memoryh'
 
 const db = await MemoryH.open('./data', { namespace: 'work' })
 try {
@@ -25,7 +25,7 @@ try {
 }
 ```
 
-CommonJS callers can use `const { MemoryH } = require('memoryh-node')`. Await a write before reading its result. Independent calls can run concurrently. Closing rejects new calls, waits for accepted calls to settle and releases the directory lock. Only one open handle or process can own a directory.
+CommonJS callers can use `const { MemoryH } = require('memoryh')`. Await a write before reading its result. Independent calls can run concurrently. Closing rejects new calls, waits for accepted calls to settle and releases the directory lock. Only one open handle or process can own a directory.
 
 The default `store` mode runs keyword retrieval without models. An existing model-bound directory opens read-only in this mode. To use semantic retrieval, install the [model runtimes and weights](https://github.com/elloray/MemoryH/blob/main/docs/server.md#choose-models-locally) and open with the same embedding configuration that created the data.
 
