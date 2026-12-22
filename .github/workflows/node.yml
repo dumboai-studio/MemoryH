@@ -70,11 +70,11 @@ jobs:
           cd "$(mktemp -d)"
           npm install --offline --ignore-scripts --no-audit --no-fund "$archive"
           for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
-            test -s "node_modules/memoryh-node/native/$target.node"
+            test -s "node_modules/memoryh/native/$target.node"
           done
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
-          import { MemoryH } from 'memoryh-node'
+          import { MemoryH } from 'memoryh'
           const db = await MemoryH.open('./data')
           const saved = await db.remember({ key: 'prefs.editor', body: 'Use vim' })
           const { records } = await db.recall({ query: 'vim' })
@@ -83,8 +83,8 @@ jobs:
           JS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: memoryh-node
-          path: node/memoryh-node-*.tgz
+          name: memoryh
+          path: node/memoryh-*.tgz
           if-no-files-found: error
 
   publish:
@@ -102,13 +102,13 @@ jobs:
           registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: memoryh-node
+          name: memoryh
       - name: Publish the verified archive
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           version=${GITHUB_REF_NAME#node-v}
-          archive="memoryh-node-$version.tgz"
+          archive="memoryh-$version.tgz"
           test -f "$archive" || { echo "Tag must match the version in node/package.json"; exit 1; }
           if [[ "$version" == *-* ]]; then export NPM_CONFIG_TAG=next; fi
           npm publish "$archive" --access public --provenance

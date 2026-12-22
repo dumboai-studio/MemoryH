@@ -1,5 +1,5 @@
 {
-  "name": "memoryh-node",
+  "name": "memoryh",
   "version": "0.1.0",
   "description": "Embedded MemoryH for Node.js with native keyword and model-backed recall",
   "license": "MIT",

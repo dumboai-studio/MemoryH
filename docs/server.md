@@ -141,7 +141,7 @@ finally:
 ```
 
 ```js
-import { MemoryH } from 'memoryh-node'
+import { MemoryH } from 'memoryh'
 
 const db = await MemoryH.open('data', { mode: 'engine', config: 'models.toml' })
 try {

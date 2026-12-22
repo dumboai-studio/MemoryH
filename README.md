@@ -363,12 +363,12 @@ fn main() -> memoryh::Result<()> {
 }
 ```
 
-### 4. Node.js (`memoryh-node`)
+### 4. Node.js (`memoryh`)
 
 The [Node.js SDK](node/README.md) selects the native module for macOS or Linux (glibc) on ARM64 or x64. See the [installation instructions](node/README.md#install) for the workflow archive and npm releases. Use `mode: "engine"` with your existing `models.toml` for semantic retrieval.
 
 ```js
-import { MemoryH } from 'memoryh-node'
+import { MemoryH } from 'memoryh'
 
 const db = await MemoryH.open('./demo')
 try {
