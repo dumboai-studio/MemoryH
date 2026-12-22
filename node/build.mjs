@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { copyFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync } from 'node:fs'
 
 // Keep the original Mach-O layout on Apple Silicon, as for the Python extension.
 const flags = process.platform === 'darwin' ? [
@@ -16,5 +16,7 @@ const addon = output.trim().split('\n').map(line => JSON.parse(line)).find(
   entry => entry.reason === 'compiler-artifact' && entry.target.name === 'memoryh_node'
 )
 if (!addon) throw new Error('Missing memoryh-node build artifact')
-copyFileSync(addon.filenames.find(path => /\.(dylib|so|dll)$/.test(path)), 'memoryh.node')
+mkdirSync('native', { recursive: true })
+const binary = addon.filenames.find(path => /\.(dylib|so|dll)$/.test(path))
+copyFileSync(binary, `native/${process.platform}-${process.arch}.node`)
 copyFileSync('../LICENSE', 'LICENSE')

@@ -2,17 +2,11 @@
 
 Use MemoryH in a Node.js process through Node-API. The addon runs storage, inference and shutdown on libuv workers and shares the Rust SDK's memory operations. It starts no Python worker or HTTP listener.
 
-## Build and install
+## Install
 
-Use Node.js 20+ and the Rust toolchain from the repository. Run these commands from the MemoryH root.
+Use Node.js 20 or later. Once the first npm release is available, install it with `npm install memoryh-node`. To try an unpublished build, download the `memoryh-node` artifact from the [Node.js SDK workflow](https://github.com/elloray/MemoryH/actions/workflows/node.yml), unzip it and run `npm install ./memoryh-node-0.1.0.tgz` with the actual filename.
 
-```sh
-npm --prefix node run build
-npm --prefix node test
-(cd node && npm pack)
-```
-
-Install the resulting archive in the consuming project with `npm install /path/to/memoryh-node-0.1.0.tgz`. The archive includes the compiled addon and TypeScript declarations. Build it on the target OS and CPU architecture. Models and runtime libraries are installed separately.
+One npm archive contains the native modules for macOS and Linux (glibc, built on Ubuntu 22.04), each on ARM64 and x64. Node loads the module matching its own platform and CPU architecture. Installation needs no compiler, install scripts or extra binary downloads. For semantic retrieval, install the model runtimes and weights separately. Native MLX requires Apple Silicon.
 
 ## Use
 
@@ -56,3 +50,23 @@ Methods accept the same argument objects and return the same structured results 
 | `compact` | Run storage maintenance |
 
 Use a unique `request_id` for each save and reuse it only for identical retries. Check `active` on replay. Namespaces filter retrieval and listing. Keys and IDs are unique across the directory. Include the tenant or goal in keys and authorize direct reads and edits in the host application.
+
+## Build from source
+
+Use Node.js 20+ and Rust 1.93.1. Run these commands from the MemoryH root to test on your machine and pack a local build.
+
+```sh
+npm --prefix node run build
+npm --prefix node test
+(cd node && npm pack)
+```
+
+A clean local build contains only the host module. Use the workflow archive for distribution.
+
+## Release
+
+The `node.yml` workflow builds and tests all four targets on pull requests and manual runs. It checks the contents of the packed archive and installs it offline in a clean project.
+
+To release, set the version in `node/package.json` and push a matching tag such as `node-v0.1.0` in `elloray/MemoryH`. The tag workflow publishes the tested archive with provenance. Stable versions use `latest` and prereleases use `next`. Server tags, pull requests, forks and manual runs cannot publish this package.
+
+For the first release, the maintainer can provide a short-lived npm publishing token as the `NPM_TOKEN` Actions secret. Once the package exists, configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for `elloray/MemoryH`, workflow `node.yml`, and remove the secret.

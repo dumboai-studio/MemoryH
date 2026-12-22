@@ -1,6 +1,7 @@
 'use strict'
 
-const native = require('./memoryh.node')
+const target = `${process.platform}-${process.arch}`
+const native = require(`./native/${target}.node`)
 
 class MemoryH {
   #handle

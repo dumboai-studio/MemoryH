@@ -1,0 +1,114 @@
+name: Node.js SDK
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/node.yml'
+      - 'node/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/model-weights.sha256'
+      - 'LICENSE'
+  workflow_dispatch:
+  push:
+    tags: ['node-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Build and test the native module
+        working-directory: node
+        env:
+          RUSTUP_TOOLCHAIN: 1.93.1
+        run: |
+          rustup toolchain install 1.93.1 --profile minimal
+          npm run build
+          npm test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.runner }}
+          path: node/native/*.node
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: node/native
+          merge-multiple: true
+      - name: Pack the tested modules and verify a clean offline install
+        working-directory: node
+        run: |
+          cp ../LICENSE .
+          archive=$(npm pack --ignore-scripts --silent)
+          archive="$PWD/$archive"
+          cd "$(mktemp -d)"
+          npm install --offline --ignore-scripts --no-audit --no-fund "$archive"
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            test -s "node_modules/memoryh-node/native/$target.node"
+          done
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { MemoryH } from 'memoryh-node'
+          const db = await MemoryH.open('./data')
+          const saved = await db.remember({ key: 'prefs.editor', body: 'Use vim' })
+          const { records } = await db.recall({ query: 'vim' })
+          assert.equal(records[0].id, saved.id)
+          await db.close()
+          JS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: memoryh-node
+          path: node/memoryh-node-*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: pack
+    if: github.repository == 'elloray/MemoryH' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/node-v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: memoryh-node
+      - name: Publish the verified archive
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          version=${GITHUB_REF_NAME#node-v}
+          archive="memoryh-node-$version.tgz"
+          test -f "$archive" || { echo "Tag must match the version in node/package.json"; exit 1; }
+          if [[ "$version" == *-* ]]; then export NPM_CONFIG_TAG=next; fi
+          npm publish "$archive" --access public --provenance

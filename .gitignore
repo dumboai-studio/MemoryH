@@ -12,6 +12,7 @@ __pycache__/
 /memoryh-data/
 /dist/
 
-/node/memoryh.node
+/node/*.node
+/node/native/
 /node/LICENSE
 /node/*.tgz

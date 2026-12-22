@@ -12,7 +12,9 @@
   "main": "./index.js",
   "types": "./index.d.ts",
   "engines": { "node": ">=20" },
-  "files": ["index.js", "index.d.ts", "memoryh.node", "LICENSE"],
+  "os": ["darwin", "linux"],
+  "cpu": ["arm64", "x64"],
+  "files": ["index.js", "index.d.ts", "native/*.node", "LICENSE"],
   "scripts": {
     "build": "node build.mjs",
     "prepack": "npm run build",

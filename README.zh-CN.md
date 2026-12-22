@@ -365,10 +365,10 @@ fn main() -> memoryh::Result<()> {
 
 ### 4. Node.js (`memoryh-node`)
 
-在仓库根目录运行 `npm --prefix node run build` 构建 [Node.js 原生 SDK](node/README.md)。在 Node 进程内即可读写记忆。需要语义检索时，指定 `mode: "engine"` 并沿用已有的 `models.toml`。
+[Node.js SDK](node/README.md) 根据 Node 进程的系统和架构加载原生模块，支持 macOS 和 Linux（glibc）的 ARM64、x64。可按[安装说明](node/README.md#install) 使用 CI 构建的安装包或 npm 发布版。需要语义检索时，指定 `mode: "engine"` 并沿用已有的 `models.toml`。
 
 ```js
-import { MemoryH } from './node/index.js'
+import { MemoryH } from 'memoryh-node'
 
 const db = await MemoryH.open('./demo')
 try {
