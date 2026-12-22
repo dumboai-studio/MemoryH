@@ -70,11 +70,11 @@ jobs:
           cd "$(mktemp -d)"
           npm install --offline --ignore-scripts --no-audit --no-fund "$archive"
           for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
-            test -s "node_modules/memoryh/native/$target.node"
+            test -s "node_modules/@dumbo-ai/memoryh/native/$target.node"
           done
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
-          import { MemoryH } from 'memoryh'
+          import { MemoryH } from '@dumbo-ai/memoryh'
           const db = await MemoryH.open('./data')
           const saved = await db.remember({ key: 'prefs.editor', body: 'Use vim' })
           const { records } = await db.recall({ query: 'vim' })
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memoryh
-          path: node/memoryh-*.tgz
+          path: node/dumbo-ai-memoryh-*.tgz
           if-no-files-found: error
 
   publish:
@@ -108,7 +108,7 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           version=${GITHUB_REF_NAME#node-v}
-          archive="memoryh-$version.tgz"
+          archive="dumbo-ai-memoryh-$version.tgz"
           test -f "$archive" || { echo "Tag must match the version in node/package.json"; exit 1; }
           if [[ "$version" == *-* ]]; then export NPM_CONFIG_TAG=next; fi
           npm publish "$archive" --access public --provenance
