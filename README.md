@@ -4,7 +4,7 @@
 
 **SQLite for AI Agent Memory — embedded, MVCC-versioned, and auditable.**
 
-Rust Crate (`memoryh`) · Python Bindings (`memoryh_store`) · Built-in MCP Server (`memoryh-mcp`)
+Rust Crate (`memoryh`) · Python Bindings (`memoryh_store`) · [Node.js SDK](node/README.md) · Built-in MCP Server (`memoryh-mcp`)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -299,6 +299,8 @@ bash scripts/build-scann.sh && uv run --script scripts/prepare-ggml.py
 
 On Apple Silicon, you can use native MLX with the [same models.toml as the server](docs/server.md#use-the-same-models-in-an-sdk). Run `bash scripts/prepare-mlx.sh` in place of the GGML preparation step and open a new or compatible store with `MemoryEngine.from_config("memoryh-demo")`.
 
+For agent workflows, the [embedded SDK](docs/server.md#use-the-same-models-in-an-sdk) provides the same `remember` and `recall` operations as MCP. Rust exposes `memoryh::agent::MemoryService` with the `agent` or `engine` feature. Python exposes `remember`, `recall` and `list_memories` on `MemoryEngine`. No server process is required.
+
 ```python
 import os
 from memoryh_store import MemoryEngine
@@ -358,6 +360,22 @@ fn main() -> memoryh::Result<()> {
     println!("Current: {}", hits[0].memory.body);
     println!("History: {}", store.get_by_id("coffee-v1")?.unwrap().memory.body);
     Ok(())
+}
+```
+
+### 4. Node.js (`memoryh-node`)
+
+The [Node.js SDK](node/README.md) selects the native module for macOS or Linux (glibc) on ARM64 or x64. See the [installation instructions](node/README.md#install) for the workflow archive and npm releases. Use `mode: "engine"` with your existing `models.toml` for semantic retrieval.
+
+```js
+import { MemoryH } from 'memoryh-node'
+
+const db = await MemoryH.open('./demo')
+try {
+  await db.remember({ key: 'prefs.editor', body: 'Use vim' })
+  console.log(await db.recall({ query: 'editor' }))
+} finally {
+  await db.close()
 }
 ```
 

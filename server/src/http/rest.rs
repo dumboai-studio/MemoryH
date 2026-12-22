@@ -1,10 +1,11 @@
 //! Application HTTP API. The service owns validation, metadata and version checks.
-use crate::service::{Operation, Server, ServiceError};
+use crate::Server;
 use axum::{
     extract::Query,
     http::{Method, StatusCode as Status, Uri},
 };
 use memoryh::Error;
+use memoryh::agent::{Operation, ServiceError};
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -20,7 +21,7 @@ struct Page {
 fn list(server: &Server, uri: &Uri) -> Result<Value, ServiceError> {
     let Query(page) =
         Query::<Page>::try_from_uri(uri).map_err(|e| ServiceError::Invalid(e.to_string()))?;
-    server.list_memories(
+    server.memory.list_memories(
         page.namespace,
         page.after.as_deref().unwrap_or(""),
         page.limit.unwrap_or(50),
@@ -39,25 +40,25 @@ pub(super) fn dispatch(
 ) -> (Status, Option<Value>) {
     let error = |status, message: &str| (status, Some(json!({"error": message})));
     match execute(server, method, uri, bytes) {
-        Ok(value)
+        Ok(None) => error(Status::NOT_FOUND, "unknown operation"),
+        Ok(Some(value))
             if value["found"] == false
                 || value["versions"].as_array().is_some_and(Vec::is_empty) =>
         {
             error(Status::NOT_FOUND, "memory not found")
         }
-        Ok(value) if uri.path() == "/memories" && method == Method::POST => {
+        Ok(Some(value)) if uri.path() == "/memories" && method == Method::POST => {
             (Status::CREATED, Some(value))
         }
-        Ok(value) => (Status::OK, Some(value)),
+        Ok(Some(value)) => (Status::OK, Some(value)),
         Err(e) => {
             let status = match e {
-                ServiceError::Unknown => Status::NOT_FOUND,
                 ServiceError::ReadOnly => Status::FORBIDDEN,
                 ServiceError::Invalid(_) | ServiceError::Engine(Error::InvalidQuery(_)) => {
                     Status::BAD_REQUEST
                 }
                 ServiceError::Engine(Error::Conflict(_)) => Status::CONFLICT,
-                ServiceError::Engine(_) => Status::INTERNAL_SERVER_ERROR,
+                ServiceError::Engine(_) | ServiceError::Journal(_) => Status::INTERNAL_SERVER_ERROR,
             };
             error(status, &e.to_string())
         }
@@ -69,10 +70,10 @@ fn execute(
     method: &Method,
     uri: &Uri,
     bytes: &[u8],
-) -> Result<Value, ServiceError> {
+) -> Result<Option<Value>, ServiceError> {
     let path = uri.path();
     if path == "/memories" && method == Method::GET {
-        return list(server, uri);
+        return list(server, uri).map(Some);
     }
     if uri.query().is_some() {
         return Err(ServiceError::Invalid("unexpected query parameters".into()));
@@ -86,13 +87,13 @@ fn execute(
         (&Method::POST, "/memories") => Operation::Put,
         (&Method::POST, "/memories/search") => Operation::Search,
         _ => {
-            let segment = path
-                .strip_prefix("/memories/")
-                .ok_or(ServiceError::Unknown)?;
+            let Some(segment) = path.strip_prefix("/memories/") else {
+                return Ok(None);
+            };
             let history = segment.strip_suffix("/history");
             let raw = history.unwrap_or(segment);
             if raw.is_empty() || raw.contains('/') {
-                return Err(ServiceError::Unknown);
+                return Ok(None);
             }
             let key = percent_decode_str(raw)
                 .decode_utf8()
@@ -108,9 +109,9 @@ fn execute(
                 (&Method::GET, false) => Operation::Get,
                 (&Method::PUT, false) => Operation::Replace,
                 (&Method::DELETE, false) => Operation::Retract,
-                _ => return Err(ServiceError::Unknown),
+                _ => return Ok(None),
             }
         }
     };
-    server.execute(operation, &args)
+    server.memory.execute(operation, &args).map(Some)
 }

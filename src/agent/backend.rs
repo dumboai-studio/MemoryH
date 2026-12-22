@@ -1,53 +1,39 @@
-//! One store or inference engine per server, shared by both transports.
+//! Select a storage or inference backend for the same operations.
+use super::ServiceError;
 #[cfg(feature = "engine")]
-use crate::service::{opt_bool, opt_i64, opt_str};
-use crate::{config::Config, service::ServiceError};
-use memoryh::{
+use super::{opt_bool, opt_i64, opt_str};
+use crate::{
     CompactionOptions, CompactionStats, MemoryFilter, Mutation, Query, Record, SearchMethod,
     SearchOptions, SharedStore, Store, Version,
 };
 use serde_json::{Map, Value};
 
-pub(crate) struct SearchHits {
-    pub(crate) ranked: Vec<Record>,
-    pub(crate) background: Vec<Record>,
-    pub(crate) summary_sources: std::collections::BTreeMap<String, Vec<String>>,
+pub(super) struct SearchHits {
+    pub(super) ranked: Vec<Record>,
+    pub(super) background: Vec<Record>,
+    pub(super) summary_sources: std::collections::BTreeMap<String, Vec<String>>,
     #[cfg(feature = "engine")]
-    pub(crate) evidence: Option<(Vec<memoryh::engine::DeliveryBlock>, usize, usize)>,
+    pub(super) evidence: Option<(Vec<crate::engine::DeliveryBlock>, usize, usize)>,
 }
 
-pub(crate) enum Backend {
+pub(super) enum Backend {
     Store {
         db: SharedStore,
         read_only: bool,
     },
     #[cfg(feature = "engine")]
-    Engine(Box<memoryh::engine::MemoryEngine>),
+    Engine(Box<crate::engine::MemoryEngine>),
 }
 
 impl Backend {
-    pub(crate) fn open(config: &Config) -> memoryh::Result<Self> {
-        #[cfg(feature = "engine")]
-        if let Some(configured) = &config.models {
-            let models = configured.load(config.threads)?;
-            let engine =
-                memoryh::engine::MemoryEngine::open(&config.dir, config.options.clone(), models)?;
-            return Ok(Self::Engine(Box::new(engine)));
-        }
-        Ok(Self::from_store(Store::open(
-            &config.dir,
-            config.options.clone(),
-        )?))
-    }
-
-    pub(crate) fn from_store(store: Store) -> Self {
+    pub(super) fn from_store(store: Store) -> Self {
         Self::Store {
             read_only: store.has_embedding_space(),
             db: store.into_shared(),
         }
     }
 
-    pub(crate) fn read_only(&self) -> bool {
+    pub(super) fn read_only(&self) -> bool {
         matches!(
             self,
             Self::Store {
@@ -57,7 +43,7 @@ impl Backend {
         )
     }
 
-    pub(crate) fn mode_name(&self) -> &'static str {
+    pub(super) fn mode_name(&self) -> &'static str {
         match self {
             Self::Store { .. } => "store",
             #[cfg(feature = "engine")]
@@ -65,7 +51,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn revision(&self) -> memoryh::Result<u64> {
+    pub(super) fn revision(&self) -> crate::Result<u64> {
         match self {
             Self::Store { db, .. } => db.revision(),
             #[cfg(feature = "engine")]
@@ -73,7 +59,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn apply(&self, mutations: &[Mutation]) -> memoryh::Result<u64> {
+    pub(super) fn apply(&self, mutations: &[Mutation]) -> crate::Result<u64> {
         match self {
             Self::Store { db, .. } => db.apply(mutations),
             #[cfg(feature = "engine")]
@@ -81,11 +67,11 @@ impl Backend {
         }
     }
 
-    pub(crate) fn apply_if_unchanged(
+    pub(super) fn apply_if_unchanged(
         &self,
         mutations: &[Mutation],
         since: u64,
-    ) -> memoryh::Result<u64> {
+    ) -> crate::Result<u64> {
         match self {
             Self::Store { db, .. } => db.apply_if_unchanged(mutations, since),
             #[cfg(feature = "engine")]
@@ -93,7 +79,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn get_with_revision(&self, key: &str) -> memoryh::Result<(u64, Option<Record>)> {
+    pub(super) fn get_with_revision(&self, key: &str) -> crate::Result<(u64, Option<Record>)> {
         match self {
             Self::Store { db, .. } => db.get_with_revision(key),
             #[cfg(feature = "engine")]
@@ -101,12 +87,12 @@ impl Backend {
         }
     }
 
-    pub(crate) fn list(
+    pub(super) fn list(
         &self,
         filter: &MemoryFilter,
         after: &str,
         limit: usize,
-    ) -> memoryh::Result<(Vec<Record>, bool)> {
+    ) -> crate::Result<(Vec<Record>, bool)> {
         match self {
             Self::Store { db, .. } => db.list(filter, after, limit),
             #[cfg(feature = "engine")]
@@ -114,7 +100,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn get(&self, key: &str) -> memoryh::Result<Option<Record>> {
+    pub(super) fn get(&self, key: &str) -> crate::Result<Option<Record>> {
         match self {
             Self::Store { db, .. } => db.get(key),
             #[cfg(feature = "engine")]
@@ -122,7 +108,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn get_at(&self, key: &str, revision: u64) -> memoryh::Result<Option<Record>> {
+    pub(super) fn get_at(&self, key: &str, revision: u64) -> crate::Result<Option<Record>> {
         match self {
             Self::Store { db, .. } => db.get_at(key, revision),
             #[cfg(feature = "engine")]
@@ -130,7 +116,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn get_by_id(&self, id: &str) -> memoryh::Result<Option<Record>> {
+    pub(super) fn get_by_id(&self, id: &str) -> crate::Result<Option<Record>> {
         match self {
             Self::Store { db, .. } => db.get_by_id(id),
             #[cfg(feature = "engine")]
@@ -138,7 +124,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn history_with_revision(&self, key: &str) -> memoryh::Result<(u64, Vec<Version>)> {
+    pub(super) fn history_with_revision(&self, key: &str) -> crate::Result<(u64, Vec<Version>)> {
         match self {
             Self::Store { db, .. } => db.history_with_revision(key),
             #[cfg(feature = "engine")]
@@ -146,10 +132,10 @@ impl Backend {
         }
     }
 
-    pub(crate) fn compact_vectors(
+    pub(super) fn compact_vectors(
         &self,
         options: CompactionOptions,
-    ) -> memoryh::Result<CompactionStats> {
+    ) -> crate::Result<CompactionStats> {
         match self {
             Self::Store { db, .. } => db.compact_vectors_with(options),
             #[cfg(feature = "engine")]
@@ -157,7 +143,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn archive_retired_segments(&self, keep_recent: u64) -> memoryh::Result<u64> {
+    pub(super) fn archive_retired_segments(&self, keep_recent: u64) -> crate::Result<u64> {
         match self {
             Self::Store { db, .. } => db.archive_retired_segments(keep_recent),
             #[cfg(feature = "engine")]
@@ -165,13 +151,13 @@ impl Backend {
         }
     }
 
-    pub(crate) fn search(
+    pub(super) fn search(
         &self,
         query: &str,
         top_k: usize,
         filter: &MemoryFilter,
         args: &Map<String, Value>,
-        tagged: memoryh::TaggedContext<'_>,
+        tagged: crate::TaggedContext<'_>,
     ) -> Result<SearchHits, ServiceError> {
         match self {
             Self::Store { db, .. } => {
@@ -208,22 +194,21 @@ impl Backend {
                 let question_date = opt_str(args, "question_date")?;
                 let as_of_ms = opt_i64(args, "as_of_ms")?;
                 let hybrid = opt_bool(args, "hybrid")?.unwrap_or(false);
-                let mut context = memoryh::engine::QueryContext {
+                let mut context = crate::engine::QueryContext {
                     filter: filter.clone(),
                     as_of_ms,
                     ..Default::default()
                 };
                 if let Some(raw_date) = question_date.as_deref() {
-                    let parsed =
-                        memoryh::engine::parse_question_date(raw_date).ok_or_else(|| {
-                            format!("invalid question_date {raw_date:?}, expected YYYY-MM-DD")
-                        })?;
+                    let parsed = crate::engine::parse_question_date(raw_date).ok_or_else(|| {
+                        format!("invalid question_date {raw_date:?}, expected YYYY-MM-DD")
+                    })?;
                     context.question_date = Some(parsed);
                 }
                 let mode = if hybrid {
-                    memoryh::engine::EvidenceMode::Hybrid
+                    crate::engine::EvidenceMode::Hybrid
                 } else {
-                    memoryh::engine::EvidenceMode::OriginalsOnly
+                    crate::engine::EvidenceMode::OriginalsOnly
                 };
                 let (profile, background) =
                     e.retrieve_with_tagged_context(query, Some(top_k), &context, mode, tagged)?;

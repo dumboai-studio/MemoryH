@@ -9,7 +9,7 @@ pub(crate) use history::Locations;
 mod index;
 mod journal;
 pub(crate) mod log;
-#[cfg(any(feature = "engine", feature = "mcp"))]
+#[cfg(feature = "agent")]
 pub mod migration;
 
 use std::path::Path;

@@ -944,7 +944,7 @@ mod tests {
         );
         assert!(store.apply(&[put("chat:1", "v3")]).is_err());
         assert_eq!(store.get("chat:01").unwrap().unwrap().memory.id, "v1");
-        #[cfg(any(feature = "engine", feature = "mcp"))]
+        #[cfg(feature = "agent")]
         for prefix in [None, Some("legacy/")] {
             let error = crate::migration::ReservedKeyMap::plan(&store, prefix)
                 .unwrap_err()

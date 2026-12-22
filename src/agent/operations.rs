@@ -1,15 +1,14 @@
-//! High-level tools for agent hosts. Ordinary tags keep the context convention
-//! usable from every binding. Retry identity is scoped to the MCP directory.
-use crate::retry::{Precondition, Request, Reservation};
-use crate::service::{Server, opt_bool, opt_str, opt_u64, req_str, resolve_namespace};
-use memoryh::{Error, Memory, Mutation, Record};
+//! Remember and recall policy shared by every host.
+use super::retry::{Precondition, Request, Reservation};
+use super::{MemoryService, ServiceError, opt_bool, opt_str, opt_u64, req_str, resolve_namespace};
+use crate::{Error, Memory, Mutation, Record};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 const PREFERENCE: &str = "preference";
 const PROJECT: &str = "project:";
 
-fn context_tag(key: &str) -> Option<String> {
+pub(super) fn context_tag(key: &str) -> Option<String> {
     if key
         .strip_prefix("personal.preference.")
         .or_else(|| key.strip_prefix("prefs."))
@@ -19,15 +18,6 @@ fn context_tag(key: &str) -> Option<String> {
     }
     let (project, name) = key.strip_prefix("project.")?.split_once('.')?;
     (!project.is_empty() && !name.is_empty()).then(|| format!("{PROJECT}{project}"))
-}
-
-pub(super) fn ensure_context_tag(memory: &mut Memory) {
-    if let Some(tag) = context_tag(&memory.key) {
-        let tags = &mut memory.meta.get_or_insert_with(Default::default).tags;
-        if !tags.contains(&tag) {
-            tags.push(tag);
-        }
-    }
 }
 
 fn same_fact(current: &Memory, next: &Memory) -> bool {
@@ -54,14 +44,14 @@ fn outcome(key: &str, plan: &Reservation, revision: u64) -> Value {
     }
 }
 
-impl Server {
+impl MemoryService {
     fn matches_active_fact(
         &self,
         args: &Map<String, Value>,
         key: &str,
         namespace: Option<&str>,
         current: Option<&Record>,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Value>, ServiceError> {
         let Some(head) = current else {
             return Ok(None);
         };
@@ -76,8 +66,7 @@ impl Server {
         {
             return Ok(None);
         }
-        let mut candidate = self.build_memory(args, Some(&head.memory))?;
-        ensure_context_tag(&mut candidate);
+        let candidate = self.build_memory(args, Some(&head.memory))?;
         Ok(same_fact(&head.memory, &candidate).then(|| {
             json!({
                 "status": "unchanged",
@@ -94,20 +83,16 @@ impl Server {
         expected_key: &str,
         plan: &Reservation,
         explicit: bool,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Value>, ServiceError> {
         let guarded = args.get("expected_id").is_some_and(|id| !id.is_null());
-        let Some(record) = self
-            .backend
-            .get_by_id(&plan.id)
-            .map_err(|e| e.to_string())?
-        else {
+        let Some(record) = self.backend.get_by_id(&plan.id)? else {
             if plan.unchanged {
                 return Err("missing original version for an unchanged request".into());
             }
             if plan.rejected {
                 if !explicit && !guarded {
                     let namespace = resolve_namespace(args, self.default_namespace.as_deref())?;
-                    let current = self.backend.get(expected_key).map_err(|e| e.to_string())?;
+                    let current = self.backend.get(expected_key)?;
                     if let Some(reply) = self.matches_active_fact(
                         args,
                         expected_key,
@@ -136,12 +121,12 @@ impl Server {
         {
             return Err("request reservation does not match the stored version".into());
         }
-        let current = self.backend.get(key).map_err(|e| e.to_string())?;
+        let current = self.backend.get(key)?;
         let active = current.as_ref().is_some_and(|r| r.memory.id == plan.id);
         // A tokenless CAS still requires its original guard to be live.
         // Only a no-op can satisfy that condition after a successful save.
         if !explicit && guarded && (!plan.unchanged || !active) {
-            return Err(Precondition::ExpectedId.message());
+            return Err(Precondition::ExpectedId.message().into());
         }
         if !explicit && !active {
             if let Some(reply) =
@@ -161,7 +146,7 @@ impl Server {
         Ok(Some(reply))
     }
 
-    pub(super) fn tool_remember(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    pub(super) fn remember_inner(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
         let key = req_str(args, "key")?;
         if key.trim().is_empty() {
             return Err("key must contain non-whitespace text".into());
@@ -173,13 +158,12 @@ impl Server {
         }
         let request = Request::parse(args, namespace.as_deref())?;
         let _slot = self.requests.lock_slot(&request);
-        if key.starts_with(memoryh::DERIVED_KEY_PREFIX)
+        if key.starts_with(crate::DERIVED_KEY_PREFIX)
             && let Some(plan) = self.requests.existing(&self.dir, &request)?
         {
             // Verify the original fingerprint before translating a historical
             // key. Only the immutable version can be acknowledged here.
-            let keys =
-                memoryh::migration::ReservedKeyMap::load(&self.dir).map_err(|e| e.to_string())?;
+            let keys = crate::migration::ReservedKeyMap::load(&self.dir)?;
             if let Some(reply) = self.replay(
                 args,
                 keys.get(&key).unwrap_or(&key),
@@ -189,16 +173,12 @@ impl Server {
                 return Ok(reply);
             }
         }
-        memoryh::validate_original_key(&key).map_err(|e| e.to_string())?;
-        let (mut snapshot, mut current) = self
-            .backend
-            .get_with_revision(&key)
-            .map_err(|e| e.to_string())?;
+        crate::validate_original_key(&key)?;
+        let (mut snapshot, mut current) = self.backend.get_with_revision(&key)?;
         let mut next = self.build_memory(args, current.as_ref().map(|r| &r.memory))?;
         if next.body.trim().is_empty() {
             return Err("body must contain non-whitespace text".into());
         }
-        ensure_context_tag(&mut next);
         let propose = || {
             let prior = current.as_ref().map(|r| &r.memory);
             if prior.is_some_and(|m| {
@@ -225,15 +205,11 @@ impl Server {
         if current.as_ref().map(|r| &r.memory.id) != plan.before.as_ref() {
             // Re-read the active head before rejecting so a stale snapshot never
             // poisons a live reservation bound by a concurrent retry.
-            let (fresh_snapshot, fresh_current) = self
-                .backend
-                .get_with_revision(&key)
-                .map_err(|e| e.to_string())?;
+            let (fresh_snapshot, fresh_current) = self.backend.get_with_revision(&key)?;
             if fresh_current.as_ref().map(|r| &r.memory.id) == plan.before.as_ref() {
                 snapshot = fresh_snapshot;
                 current = fresh_current;
                 next = self.build_memory(args, current.as_ref().map(|r| &r.memory))?;
-                ensure_context_tag(&mut next);
             } else {
                 if let Some(reply) = self.replay(args, &key, &plan, request.explicit)? {
                     return Ok(reply);
@@ -281,7 +257,7 @@ impl Server {
                 }
                 self.requests.reject(&self.dir, &request, plan)?;
                 if !request.explicit && expected.is_none() {
-                    let current = self.backend.get(&key).map_err(|e| e.to_string())?;
+                    let current = self.backend.get(&key)?;
                     if let Some(reply) = self.matches_active_fact(
                         args,
                         &key,
@@ -291,14 +267,14 @@ impl Server {
                         return Ok(reply);
                     }
                 }
-                Err(e.to_string())
+                Err(e.into())
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.into()),
         }
     }
 
-    pub(super) fn tool_recall(&self, args: &Map<String, Value>) -> Result<Value, String> {
-        let top_k = crate::service::search_limit(args)?;
+    pub(super) fn recall_inner(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
+        let top_k = super::search_limit(args)?;
         let budget = opt_u64(args, "max_chars")?.unwrap_or(4000);
         if !(1..=32768).contains(&budget) {
             return Err("max_chars must be between 1 and 32768".into());
@@ -319,16 +295,14 @@ impl Server {
         if let Some(tag) = project_tag.as_deref() {
             limits.push((tag, 2));
         }
-        let hits = self
-            .search(
-                args,
-                top_k,
-                memoryh::TaggedContext {
-                    recent: &limits,
-                    exclude_tag: (!preferences).then_some(PREFERENCE),
-                },
-            )
-            .map_err(|e| e.to_string())?;
+        let hits = self.search(
+            args,
+            top_k,
+            crate::TaggedContext {
+                recent: &limits,
+                exclude_tag: (!preferences).then_some(PREFERENCE),
+            },
+        )?;
         let mut candidates = Vec::new();
         let mut seen = BTreeSet::new();
         for (records, reason) in [(&hits.ranked, "query"), (&hits.background, "background")] {

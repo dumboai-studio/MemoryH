@@ -349,6 +349,10 @@ impl MemoryEngine {
         result
     }
 
+    pub(crate) fn storage_info(&self) -> Result<(std::path::PathBuf, crate::VectorStorage)> {
+        Ok((self.store.directory()?, self.store.vector_storage()))
+    }
+
     pub fn revision(&self) -> Result<u64> {
         self.store.revision()
     }

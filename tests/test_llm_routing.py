@@ -129,6 +129,36 @@ class HostInferenceTest(unittest.TestCase):
         }
 
     @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
+    def test_agent_operations_share_versions_and_scope_with_raw_reads(self):
+        import memoryh_store
+
+        if not hasattr(memoryh_store, "MemoryEngine"):
+            self.skipTest("requires the engine feature")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "MEMORYH_DERIVED_VIEWS": "0", "MEMORYH_QUERY_PLANNING": "0"
+        }, clear=True):
+            engine = memoryh_store.MemoryEngine(tmp, tmp, tmp, tmp, callbacks=self.needle_callbacks(),
+                                                embedding_space="needle-v1", rerank_family="probability")
+            try:
+                key = "prefs.editor"
+                saved = engine.remember(key, "needle vim", namespace="work", request_id="one")
+                engine.remember("other", "needle emacs", namespace="personal")
+                reply = engine.remember(key, "needle vim", namespace="work", request_id="one")
+                self.assertTrue(reply["replayed"])
+                self.assertEqual(engine.history(key), [(1, saved["id"])])
+                records = engine.recall("needle", namespace="work", max_chars=6)["records"]
+                self.assertEqual([(r["id"], r["kind"], r["body"]) for r in records],
+                                 [(saved["id"], "preference", "needle")])
+                self.assertEqual(engine.recall("needle", namespace="work", include_preferences=False)["count"], 0)
+                self.assertEqual(engine.list_memories(namespace="work")["records"][0]["id"], saved["id"])
+                with self.assertRaisesRegex(ValueError, "namespce"):
+                    engine.remember(key, "bad", namespce="work")
+            finally:
+                engine.close()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                engine.recall("needle")
+
+    @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
     def test_only_earlier_writes_can_supply_a_missing_guard(self):
         import memoryh_store
 

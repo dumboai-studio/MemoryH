@@ -1,0 +1,72 @@
+# MemoryH for Node.js
+
+Use MemoryH in a Node.js process through Node-API. The addon runs storage, inference and shutdown on libuv workers and shares the Rust SDK's memory operations. It starts no Python worker or HTTP listener.
+
+## Install
+
+Use Node.js 20 or later. Once the first npm release is available, install it with `npm install memoryh-node`. To try an unpublished build, download the `memoryh-node` artifact from the [Node.js SDK workflow](https://github.com/elloray/MemoryH/actions/workflows/node.yml), unzip it and run `npm install ./memoryh-node-0.1.0.tgz` with the actual filename.
+
+One npm archive contains the native modules for macOS and Linux (glibc, built on Ubuntu 22.04), each on ARM64 and x64. Node loads the module matching its own platform and CPU architecture. Installation needs no compiler, install scripts or extra binary downloads. For semantic retrieval, install the model runtimes and weights separately. Native MLX requires Apple Silicon.
+
+## Use
+
+```js
+import { MemoryH } from 'memoryh-node'
+
+const db = await MemoryH.open('./data', { namespace: 'work' })
+try {
+  const saved = await db.remember({
+    key: 'prefs.editor', body: 'Use vim', request_id: 'save-1'
+  })
+  const { records } = await db.recall({ query: 'editor', top_k: 3 })
+  console.log(saved.id, records)
+} finally {
+  await db.close()
+}
+```
+
+CommonJS callers can use `const { MemoryH } = require('memoryh-node')`. Await a write before reading its result. Independent calls can run concurrently. Closing rejects new calls, waits for accepted calls to settle and releases the directory lock. Only one open handle or process can own a directory.
+
+The default `store` mode runs keyword retrieval without models. An existing model-bound directory opens read-only in this mode. To use semantic retrieval, install the [model runtimes and weights](https://github.com/elloray/MemoryH/blob/main/docs/server.md#choose-models-locally) and open with the same embedding configuration that created the data.
+
+```js
+const db = await MemoryH.open('./data', {
+  mode: 'engine', config: '/absolute/path/to/models.toml', threads: 4
+})
+```
+
+Omitting `config` in engine mode uses the Rust SDK's configuration lookup, including `MEMORYH_CONFIG` and `~/.memoryh/models.toml`. Invalid model configuration rejects the open. Set `MEMORYH_MODEL_DIR` for a custom model directory, `MEMORYH_SCANN_LIB` for a ScaNN library outside the default build tree and `ONNX_RUNTIME_LIB` for ONNX roles. For local retrieval without a generation service set `MEMORYH_QUERY_PLANNING=0` and `MEMORYH_DERIVED_VIEWS=0` before startup. Set `MEMORYH_TEST_NODE_CONFIG` to a prepared config path to include the model-backed integration test.
+
+## API
+
+Methods accept the same argument objects and return the same structured results as the corresponding MCP operations. See [index.d.ts](index.d.ts) for types.
+
+| Method | Purpose |
+| --- | --- |
+| `remember`, `recall` | Save a durable fact and retrieve a bounded context with preferences and optional project history |
+| `search`, `listMemories` | Rank full records or browse active keys using `after` and `next_after` |
+| `get`, `audit` | Read by key, revision or ID, inspect version history or call `audit()` for store information |
+| `put`, `replace`, `retract` | Create with an optional caller-provided ID, update or retract using `expected_id` |
+| `compact` | Run storage maintenance |
+
+Use a unique `request_id` for each save and reuse it only for identical retries. Check `active` on replay. Namespaces filter retrieval and listing. Keys and IDs are unique across the directory. Include the tenant or goal in keys and authorize direct reads and edits in the host application.
+
+## Build from source
+
+Use Node.js 20+ and Rust 1.93.1. Run these commands from the MemoryH root to test on your machine and pack a local build.
+
+```sh
+npm --prefix node run build
+npm --prefix node test
+(cd node && npm pack)
+```
+
+A clean local build contains only the host module. Use the workflow archive for distribution.
+
+## Release
+
+The `node.yml` workflow builds and tests all four targets on pull requests and manual runs. It checks the contents of the packed archive and installs it offline in a clean project.
+
+To release, set the version in `node/package.json` and push a matching tag such as `node-v0.1.0` in `elloray/MemoryH`. The tag workflow publishes the tested archive with provenance. Stable versions use `latest` and prereleases use `next`. Server tags, pull requests, forks and manual runs cannot publish this package.
+
+For the first release, the maintainer can provide a short-lived npm publishing token as the `NPM_TOKEN` Actions secret. Once the package exists, configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for `elloray/MemoryH`, workflow `node.yml`, and remove the secret.

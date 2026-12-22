@@ -1,20 +1,16 @@
 //! One MemoryH server for stdio MCP, Streamable HTTP and REST.
-mod agent;
-mod backend;
 mod config;
 mod http;
 mod protocol;
-mod retry;
 mod schema;
-mod service;
 
-use backend::Backend;
 use config::Config;
-use service::Server;
+use memoryh::Store;
+use memoryh::agent::MemoryService;
 use std::{
     env,
     io::{self, BufRead, BufReader, BufWriter, Write},
-    path::Path,
+    path::PathBuf,
 };
 
 const SERVER_NAME: &str = "memoryh-mcp";
@@ -32,21 +28,38 @@ fn serve_stdio(server: &Server, reader: impl BufRead, mut writer: impl Write) ->
     Ok(())
 }
 
+struct Server {
+    memory: MemoryService,
+    configured_dir: PathBuf,
+}
+
+fn open_memory(config: &Config) -> memoryh::Result<MemoryService> {
+    #[cfg(feature = "engine")]
+    if let Some(configured) = &config.models {
+        let models = configured.load(config.threads)?;
+        let engine =
+            memoryh::engine::MemoryEngine::open(&config.dir, config.options.clone(), models)?;
+        return MemoryService::from_engine(engine);
+    }
+    Ok(MemoryService::from_store(Store::open(
+        &config.dir,
+        config.options.clone(),
+    )?))
+}
+
 fn run_with_config(config: Config) -> Result<(), String> {
-    let backend = Backend::open(&config).map_err(|e| format!("failed to open MemoryH: {e}"))?;
+    let memory = open_memory(&config).map_err(|e| format!("failed to open MemoryH: {e}"))?;
     eprintln!(
         "{SERVER_NAME} {SERVER_VERSION} opened (mode={}, read_only={}, dir={}, vector_storage={:?})",
-        backend.mode_name(),
-        backend.read_only(),
-        Path::new(&config.dir).display(),
+        memory.mode_name(),
+        memory.read_only(),
+        config.dir.display(),
         config.options.vector_storage
     );
-    let server = Server::new(
-        backend,
-        config.dir,
-        config.options.vector_storage,
-        config.default_namespace,
-    );
+    let server = Server {
+        memory: memory.with_namespace(config.default_namespace),
+        configured_dir: config.dir,
+    };
     if let Some(http) = config.http {
         return http.serve(server).map_err(|e| format!("HTTP server: {e}"));
     }
