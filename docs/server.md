@@ -141,7 +141,7 @@ finally:
 ```
 
 ```js
-import { MemoryH } from 'memoryh'
+import { MemoryH } from '@dumbo-ai/memoryh'
 
 const db = await MemoryH.open('data', { mode: 'engine', config: 'models.toml' })
 try {
