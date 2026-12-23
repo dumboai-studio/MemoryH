@@ -365,7 +365,7 @@ fn main() -> memoryh::Result<()> {
 
 ### 4. Node.js (`@dumbo-ai/memoryh`)
 
-[Node.js SDK](node/README.md) 根据 Node 进程的系统和架构加载原生模块，支持 macOS 和 Linux（glibc）的 ARM64、x64。可按[安装说明](node/README.md#install) 使用 CI 构建的安装包或 npm 发布版。需要语义检索时，指定 `mode: "engine"` 并沿用已有的 `models.toml`。
+[Node.js SDK](node/README.md) 根据 Node 进程的系统和架构加载原生模块，支持 macOS 和 Linux（glibc）的 ARM64、x64。可按[安装说明](node/README.md#install) 使用 CI 构建的安装包或 npm 发布版。需要语义检索时，指定 `mode: "engine"` 并沿用已有的 `models.toml`。npm 包已包含 Apple Silicon 版 MLX 适配库和 ScaNN 检索库，可直接[配置 Metal 运行库和模型权重](node/README.md#apple-silicon-setup)，无需本地编译。
 
 ```js
 import { MemoryH } from '@dumbo-ai/memoryh'

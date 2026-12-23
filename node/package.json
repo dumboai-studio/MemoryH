@@ -1,6 +1,6 @@
 {
   "name": "@dumbo-ai/memoryh",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Embedded MemoryH for Node.js with native keyword and model-backed recall",
   "license": "MIT",
   "repository": {
@@ -14,9 +14,20 @@
   "engines": { "node": ">=20" },
   "os": ["darwin", "linux"],
   "cpu": ["arm64", "x64"],
-  "files": ["index.js", "index.d.ts", "native/*.node", "LICENSE"],
+  "files": [
+    "index.js", "index.d.ts", "mlx.js", "mlx.d.ts", "LICENSE",
+    "native/*.node",
+    "native/darwin-arm64/lib/libmemoryh-mlx-ffi.dylib",
+    "native/darwin-arm64/lib/libscann_core.dylib",
+    "native/darwin-arm64/scripts/prepare-mlx.sh",
+    "native/darwin-arm64/scripts/fetch-models.sh",
+    "native/darwin-arm64/scripts/model-weights.sha256",
+    "native/darwin-arm64/NOTICE",
+    "native/darwin-arm64/SHA256SUMS"
+  ],
   "scripts": {
     "build": "node build.mjs",
+    "build:runtime": "bash build-runtime.sh",
     "prepack": "npm run build",
     "test": "node --test test/*.test.mjs"
   }

@@ -365,7 +365,7 @@ fn main() -> memoryh::Result<()> {
 
 ### 4. Node.js (`@dumbo-ai/memoryh`)
 
-The [Node.js SDK](node/README.md) selects the native module for macOS or Linux (glibc) on ARM64 or x64. See the [installation instructions](node/README.md#install) for the workflow archive and npm releases. Use `mode: "engine"` with your existing `models.toml` for semantic retrieval.
+The [Node.js SDK](node/README.md) selects the native module for macOS or Linux (glibc) on ARM64 or x64. See the [installation instructions](node/README.md#install) for the workflow archive and npm releases. Use `mode: "engine"` with your existing `models.toml` for semantic retrieval. On Apple Silicon, the npm package includes the MLX adapter and ScaNN core. [Set up the Metal runtime and weights](node/README.md#apple-silicon-setup) without compiling native code.
 
 ```js
 import { MemoryH } from '@dumbo-ai/memoryh'
