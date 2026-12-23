@@ -4,9 +4,9 @@ Use MemoryH in a Node.js process through Node-API. The addon runs storage, infer
 
 ## Install
 
-Use Node.js 20 or later. Once the first npm release is available, install it with `npm install @dumbo-ai/memoryh`. To try an unpublished build, download the `memoryh` artifact from the [Node.js SDK workflow](https://github.com/elloray/MemoryH/actions/workflows/node.yml), unzip it and run `npm install ./dumbo-ai-memoryh-0.1.0.tgz` with the actual filename.
+Use Node.js 20 or later and run `npm install @dumbo-ai/memoryh`. To try an unpublished build, download the `memoryh` artifact from the [Node.js SDK workflow](https://github.com/elloray/MemoryH/actions/workflows/node.yml), unzip it and install the tarball with `npm install ./dumbo-ai-memoryh-0.1.1.tgz` (adjust the filename for the version).
 
-One npm archive contains the native modules for macOS and Linux (glibc, built on Ubuntu 22.04), each on ARM64 and x64. Node loads the module matching its own platform and CPU architecture. Installation needs no compiler, install scripts or extra binary downloads. For semantic retrieval, install the model runtimes and weights separately. Native MLX requires Apple Silicon.
+One archive contains Node-API modules for macOS and Linux (glibc, built on Ubuntu 22.04), each on ARM64 and x64. Installation needs no compiler, install scripts or extra binary downloads. The Apple Silicon build also includes the MemoryH MLX adapter and the ScaNN shared library with MemoryH's search bridge. Other targets continue to use separately configured model and retrieval libraries.
 
 ## Use
 
@@ -37,6 +37,32 @@ const db = await MemoryH.open('./data', {
 
 Omitting `config` in engine mode uses the Rust SDK's configuration lookup, including `MEMORYH_CONFIG` and `~/.memoryh/models.toml`. Invalid model configuration rejects the open. Set `MEMORYH_MODEL_DIR` for a custom model directory, `MEMORYH_SCANN_LIB` for a ScaNN library outside the default build tree and `ONNX_RUNTIME_LIB` for ONNX roles. For local retrieval without a generation service set `MEMORYH_QUERY_PLANNING=0` and `MEMORYH_DERIVED_VIEWS=0` before startup. Set `MEMORYH_TEST_NODE_CONFIG` to a prepared config path to include the model-backed integration test.
 
+## Apple Silicon setup
+
+On macOS 15 or later, use the setup entry point once from a CLI. It runs independently of the Node-API addon and does not need Xcode, Python or uv.
+
+```js
+import { setupMlxSync } from '@dumbo-ai/memoryh/mlx.js'
+
+setupMlxSync('./models')
+```
+
+Setup verifies the bundled files, downloads the matching Apple MLX Metal runtime and Qwen and Yuanbao weights (about 2.2 GiB of weights), and places the adapter next to Apple's library. Downloads are pinned by SHA-256. Rerun setup after an SDK or macOS upgrade to refresh native files and reuse verified weights. The npm archive excludes the Apple runtime, weights, headers and build toolchain.
+
+Use the [MLX models.toml example](https://github.com/elloray/MemoryH/blob/main/docs/server.md#choose-models-locally) and configure paths before opening the engine. The helpers leave the process environment unchanged.
+
+```js
+import { MemoryH } from '@dumbo-ai/memoryh'
+import { isMlxReady, mlxEnvironment } from '@dumbo-ai/memoryh/mlx.js'
+
+if (!isMlxReady('./models')) throw new Error('Run MLX setup first')
+Object.assign(process.env, mlxEnvironment('./models'), {
+  MEMORYH_QUERY_PLANNING: '0', MEMORYH_DERIVED_VIEWS: '0'
+})
+const db = await MemoryH.open('./data', { mode: 'engine', config: './models.toml' })
+// Use the engine and await db.close() when finished.
+```
+
 ## API
 
 Methods accept the same argument objects and return the same structured results as the corresponding MCP operations. See [index.d.ts](index.d.ts) for types.
@@ -61,12 +87,12 @@ npm --prefix node test
 (cd node && npm pack)
 ```
 
-A clean local build contains only the host module. Use the workflow archive for distribution.
+A clean local build contains only the host module. To include the Apple Silicon runtime, run `npm --prefix node run build:runtime` on an Apple Silicon Mac with Xcode command line tools, Git and uv before packing. Use the workflow archive for distribution.
 
 ## Release
 
 The `node.yml` workflow builds and tests all four targets on pull requests and manual runs. It checks the contents of the packed archive and installs it offline in a clean project.
 
-To release, set the version in `node/package.json` and push a matching tag such as `node-v0.1.0` in `elloray/MemoryH`. The tag workflow publishes the tested archive with provenance. Stable versions use `latest` and prereleases use `next`. Server tags, pull requests, forks and manual runs cannot publish this package.
+To release, set the version in `node/package.json` and push a matching tag such as `node-v0.1.1` in `elloray/MemoryH`. The tag workflow publishes the tested archive with provenance. Stable versions use `latest` and prereleases use `next`. Server tags, pull requests, forks and manual runs cannot publish this package.
 
 For the first release, a maintainer with permission to publish under `@dumbo-ai` can set a short-lived npm publishing token as the `NPM_TOKEN` Actions secret. Once the package exists, configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for `elloray/MemoryH`, workflow `node.yml`, and remove the secret.
