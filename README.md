@@ -4,20 +4,21 @@
 
 **SQLite for AI Agent Memory — embedded, MVCC-versioned, and auditable.**
 
-Rust Crate (`memoryh`) · Python Bindings (`memoryh_store`) · [Node.js SDK](node/README.md) · Built-in MCP Server (`memoryh-mcp`)
+[Node.js SDK](node/README.md) (`@dumbo-ai/memoryh`) · Python Bindings (`memoryh_store`) · Rust Crate (`memoryh`) · Built-in MCP Server (`memoryh-mcp`)
 
 **English** · [简体中文](README.zh-CN.md)
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.89%2B-ea580c.svg" alt="Rust 1.89+" height="20" /></a>
+  <a href="node/README.md"><img src="https://img.shields.io/badge/Node.js-20%2B-339933.svg" alt="Node.js 20+" height="20" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12%2B-3776ab.svg" alt="Python 3.12+" height="20" /></a>
-  <a href="docs/mcp.md"><img src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c3aed.svg" alt="MCP: stdio + HTTP" height="20" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.89%2B-ea580c.svg" alt="Rust 1.89+" height="20" /></a>
+  <a href="docs/server.md"><img src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c3aed.svg" alt="MCP: stdio + HTTP" height="20" /></a>
   <a href="#longmemeval-s"><img src="https://img.shields.io/badge/LongMemEval--S-95.2%25-16a34a.svg" alt="LongMemEval-S: 95.2%" height="20" /></a>
   <a href="#locomo"><img src="https://img.shields.io/badge/LoCoMo-94.81%25-16a34a.svg" alt="LoCoMo: 94.81%" height="20" /></a>
 </p>
 
-[Why MemoryH](#why-memoryh) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Documentation](#documentation)
+[Why MemoryH](#why-memoryh) · [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Documentation](#documentation)
 
 </div>
 
@@ -27,13 +28,13 @@ Rust Crate (`memoryh`) · Python Bindings (`memoryh_store`) · [Node.js SDK](nod
 
 Giving AI agents reliable long-term memory usually forces a choice between operating a heavy infrastructure stack (**Postgres + vector DB + graph store**) or falling back to naive RAG that leaks stale facts and floods the context window.
 
-**MemoryH** unifies MVCC-versioned storage, hybrid retrieval, temporal reasoning, and an MCP server into a **single-directory embedded Rust engine** — running in-process with zero external services.
+**MemoryH** unifies MVCC-versioned storage, hybrid retrieval, temporal reasoning, and an MCP server into a **single-directory embedded Rust engine** — running in-process or as a lightweight local server with zero external services.
 
 - **Single-directory embedded** — Everything lives in one local directory, with no external database daemon or cluster to deploy or maintain.
 - **Native MVCC & full auditability** — `Put`, `Replace`, and `Retract` commit atomically. Active queries never leak superseded facts, while every historical revision remains auditable, with `namespace` and `tags` scoping.
 - **High accuracy at low token cost** — Achieves **95.2% (476/500)** on LongMemEval-S (**97.45%** All-Gold Recall@20, ~4.9K avg input tokens) and **94.81% (1,460/1,540)** on LoCoMo with verbatim, provenance-linked evidence.
 - **Fast & compact locally** — **0.33 µs** hot reads, **0.28 s / 135 MiB** cold open at 1M rows, and **4× smaller** vector storage with zero Recall@20 loss.
-- **Adopt progressively** — Start zero-model in milliseconds (storage + lexical search + MCP), or enable full semantic recall, reranking, temporal reasoning, and multi-hop retrieval locally or via any OpenAI-compatible API.
+- **Adopt progressively, no Rust toolchain required** — Install prebuilt MCP/Server binaries or the prebuilt Node.js SDK without compiling Rust, start zero-model in milliseconds, or enable full local semantic recall & reranking (ONNX / Apple Silicon MLX) or any OpenAI-compatible API.
 
 | | Naive Vector RAG | Cloud Memory Stacks | **MemoryH** |
 | :--- | :--- | :--- | :--- |
@@ -44,136 +45,32 @@ Giving AI agents reliable long-term memory usually forces a choice between opera
 
 ---
 
-## Benchmarks
+## Quick Start
 
-### LongMemEval-S
+MemoryH can be used in **two ways** sharing the same embedded Rust core and MVCC storage format (one process owns a data directory at a time):
 
-All 500 multi-session histories (246,918 turns) are indexed from scratch and retrieved locally on an **Apple M4 (16 GiB)** under the [EverOS evaluation protocol](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml).
-
-| System | Retrieval & Delivery Unit | Reader Model | Avg Input Tokens | Overall | Task-Avg |
-| :--- | :--- | :--- | ---: | ---: | ---: |
-| **MemoryH** | Hybrid recall + window rerank + verbatim `DeliveryBlock` | GPT-5.6 Terra (`xhigh`) | **4,908** | **476/500 (95.2%)** | **96.5%** |
-| [EverOS Baseline](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | Multi-round recall, up to 20 episodes | Gemini 3.6 Flash | — | 94.0% | — |
-| [Official BM25](benchmarks/reports/longmemeval-results.md) | Session BM25, top 5 full sessions | `gpt-4o-2024-08-06` | 14,312 | 366/500 (73.2%) | 75.1% |
-
-<sub>End-to-end scores reflect each system paired with its respective reader model. Task-Avg is the unweighted mean across all six categories.</sub>
-
-| Single-Session User | Preference | Assistant | Knowledge Update | Temporal Reasoning | Multi-Session | Overall |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 69/70 (98.6%) | 30/30 (100%) | 55/56 (98.2%) | 76/78 (97.4%) | 126/133 (94.7%) | 120/133 (90.2%) | **476/500 (95.2%)** |
-
-**Retrieval recall.** Scored separately from question answering on the 470 non-abstention questions in the original LongMemEval-S split.
-
-| Retrieval cutoff | All gold sessions found | At least one gold session found |
-| :--- | ---: | ---: |
-| **Top 5 distinct sessions** | **438/470 (93.19%)** | **462/470 (98.30%)** |
-| Top 5 raw turns | 414/470 (88.09%) | 461/470 (98.09%) |
-| Top 20 raw turns | 458/470 (97.45%) | 469/470 (99.79%) |
-
-Both cutoffs score the source session IDs of retrieved turns, not exact evidence turns. The distinct-session cutoff scans the same ranked turn list, skipping repeat sessions until it has five distinct IDs, following the [LongMemEval turn-to-session convention](https://github.com/xiaowu0162/LongMemEval/blob/main/src/retrieval/eval_utils.py#L28-L41). This accounts for 24 more all-gold hits than cutting the list at five raw turns, without changing the ranking.
-
-**Session-level recall@5: reported results**
-
-| System | LongMemEval-S release | All gold sessions | Any gold session |
-| :--- | :--- | ---: | ---: |
-| **MemoryH (local retrieval on M4)** | Cleaned | **93.19%** | **98.30%** |
-| [Palace](https://dev.to/icegaming/how-i-measure-coding-agent-memory-retrieval-including-where-it-fails-5dl3) | Cleaned | 90.0% | 98.7% |
-| [MemHouse](https://memhouse.org/docs/benchmarks/) | Cleaned | 91.7% | 99.1% |
-| [gbrain v0.60.806.0](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md#table-3-retrieval--470-q-strict-evidence-recall5) | Cleaned | 94.89% | 99.79% |
-| [Grove](https://x-arc.ai/releases/grove/benchmark/grove-longmemeval-xarc.pdf?v=20261022#page=2) | Cleaned | 96.17% | 99.36% |
-| [Attemory (9B)](https://github.com/AttemorySystem/attemory/blob/main/benchmarks/LongMemEval.md#benchmark-results) | Cleaned | 96.38% | — |
-
-The Cleaned rows use the same named split and score 470 non-abstention questions, but retrieval setups and hardware are not matched. These are independently reported retrieval scores, not a controlled head-to-head or QA accuracy. “—” means not reported.
-
-### LongMemEval-S Cleaned retrieval and reranker ablation
-
-We reran local retrieval on an Apple M4 (16 GiB) using the [official Cleaned split](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/blob/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json). The run covered 500 questions; retrieval scores exclude the 30 abstention questions. The full pipeline recovered all gold sessions for **438/470 (93.19%)** and any gold session for **462/470 (98.30%)** among the first five distinct sessions. Its exact evidence-turn All@5 was **348/470 (74.04%)**. No answer generation or grading was run on Cleaned.
-
-The paired replay compared BM25 + vector reciprocal-rank fusion (RRF) with Yuanbao reranking on the **same first-pass candidate pool**, before follow-up retrieval and final selection. Each recall lane took up to 128 vector and 32 BM25 hits. This isolates first-pass ranking; it does not measure the full pipeline with reranking switched off.
-
-| Retrieval metric | Fusion only | + Yuanbao | Difference | Improved / regressed |
-| :--- | ---: | ---: | ---: | ---: |
-| Distinct sessions, All@5 | 430/470 (91.49%) | 435/470 (92.55%) | +1.06 pp | 6 / 1 |
-| Distinct sessions, Any@5 | 461/470 (98.09%) | 462/470 (98.30%) | +0.21 pp | 1 / 0 |
-| Top 5 raw turns, all gold source sessions | 372/470 (79.15%) | 390/470 (82.98%) | +3.83 pp | 29 / 11 |
-| Top 5 raw turns, all exact evidence turns (`has_answer=true`) | 302/470 (64.26%) | 345/470 (73.40%) | +9.15 pp | 57 / 14 |
-
-Deltas use unrounded counts. Full-pipeline local search took 12.33 s median (22.22 s p95), excluding indexing. In the 491 replays with first-pass timing available, the increment from the fusion checkpoint to the reranked order was 7.10 s median; this is a stage measurement, not end-to-end off/on latency. Replay reproduced the archived Top 20 order on 490/500 questions. Excluding the nine planner fallbacks, distinct-session All@5 was 422 → 427 of 461, and exact evidence-turn All@5 was 293 → 337 of 461.
-
-### MemROI v9
-
-**MemoryH self-test** · 24 probes, 110 scored fields per run · GPT-6.2 Sol (`low`) for answering and judging
-
-| MemoryH configuration | Literal correct / 110 | Auto-judged correct / 110 | Auto-judged accuracy |
-| :--- | ---: | ---: | ---: |
-| Keyword-only Store | 68 | 72 | 65.45% |
-| BM25 + Qwen embeddings, RRF | 74 | 82 | 74.55% |
-| **Same candidate pool + Yuanbao reranking** | **89** | **98** | **89.09%** |
-
-Yuanbao reranking added **16 correct fields (+14.55 percentage points)** over RRF with the same local candidate pool and the same cap of eight records / 4,096 tokens. The Store row is a separate baseline, not an embedding-only ablation. See the [scripts and reproduction notes](benchmarks/suites/memroi/README.md).
-
-**Published MemROI results** · same probe set · `muse-ember-1.1` setup · mean of five runs
-
-| System | Mean literal correct / 110 | Mean auto-judged correct / 110 | Auto-judged accuracy |
-| :--- | ---: | ---: | ---: |
-| Claude-Mem | 95.4 | 107.0 | 97.27% |
-| LangMem | 92.4 | 103.2 | 93.82% |
-| Hindsight | 82.2 | 89.6 | 81.45% |
-| Mem0 OSS | 61.6 | 68.2 | 62.00% |
-
-Source: [official v9 Season 1 snapshot](https://huggingface.co/datasets/memroi/memroi-benchmark/resolve/v9-season1/leaderboard/leaderboard.csv). Different model, memory configuration, and repeat count: this is context, not a head-to-head ranking. The table uses automated scoring, not the separate manual audit.
-
-### LoCoMo
-
-Evaluated across **1,540 questions** in 10 English conversations (excluding adversarial questions), with each conversation indexed independently on an **Apple M5 Max (128 GiB)**. Following the [Mem0 LoCoMo prompts and scoring rules](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py) with up to 200 retrieved memories per question, the reader averaged **9,263** input tokens.
-
-| System | Reader | Judge | Correct / Total | Accuracy |
-| :--- | :--- | :--- | ---: | ---: |
-| **MemoryH** | GPT-5.4 (`medium`) | GPT-5.4 (single pass) | **1,460 / 1,540** | **94.81%** |
-| [Zep](https://www.getzep.com/research/memory-benchmarks/) | GPT-5.4 (`medium`) | GPT-5.4 | 1,459 / 1,540 | 94.74% |
-| [Mem0 Platform (Top 200)](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/README.md#locomo) | Unspecified in summary | Unspecified in summary | 1,425 / 1,540 | 92.53% |
-| [ContextStream](https://www.contextstream.io/benchmarks) | Claude Opus 5.5 | GPT-4o-mini (majority of 3) | 1,474 / 1,540 | 95.71% |
-
-<sub>Percentages are calculated from each project's reported counts. Independent evaluations use different retrieval and grading settings.</sub>
-
-| Question Type | MemoryH | [Mem0 Per-Question Top 200](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/results/platform/locomo_results.json) |
-| :--- | ---: | ---: |
-| Single-hop | **811 / 841 (96.43%)** | 776 / 841 (92.27%) |
-| Multi-hop | **267 / 282 (94.68%)** | 263 / 282 (93.26%) |
-| Temporal | **305 / 321 (95.02%)** | 298 / 321 (92.83%) |
-| Open-domain | **77 / 96 (80.21%)** | 73 / 96 (76.04%) |
-| **Overall** | **1,460 / 1,540 (94.81%)** | **1,410 / 1,540 (91.56%)** |
-
-<sub>Mem0's per-question file uses GPT-5 as reader and judge (1,410 correct, 129 wrong, 1 error), whereas its published summary reports 1,425 correct.</sub>
-
-### Efficiency & Latency
-
-Measured on an **Apple M4 (16 GiB)**:
-
-| Metric | Result | Notes |
+| Mode | Best For | Install Without Rust Compiler |
 | :--- | :--- | :--- |
-| **Hot read latency (P50)** | **0.33 µs** (9.5× faster than SQLite) | In-process embedded read |
-| **Cold open (1M rows)** | **0.28–0.75 s / 135 MiB RAM** | Instant open without full replay |
-| **Vector scan (1M × 1024-dim)** | **28.6 ms** (19.5× faster than FP32) | Exact scan, **1.05 GB** RAM (vs. 4.10 GB FP32) |
-| **Compact vector storage** | **244.9 MiB** (-74.6% vs. FP32) | **492.8 MiB** total across 500 stores (-59.4% vs. 1,213.4 MiB), zero Recall@20 loss |
-
-> Detailed kernel microbenchmarks (concurrent group commit, cache tiers, SIMD & GPU latency), run metadata, and reproduction scripts are in [docs/benchmarks.md](docs/benchmarks.md) and the [LongMemEval-S summary](benchmarks/reports/longmemeval-s-20261214.json).
+| **1. Server / MCP** (`memoryh-mcp` / `memoryh-server`) | Claude Code, Cursor, Windsurf, Codex, or multi-agent shared HTTP & REST API | Prebuilt binaries via `scripts/install.sh` (macOS arm64, Linux x86_64) |
+| **2. Embedded SDK** (in-process `import`) | Integrating directly into Node.js, Python, or Rust applications with zero extra server | `@dumbo-ai/memoryh` ships prebuilt native addons for macOS/Linux (arm64 & x64) |
 
 ---
 
-## Quick Start
+### Option 1: Run MemoryH Server / MCP (AI Agents)
 
-For a standalone install, see the [MemoryH Server guide](docs/server.md). The Engine archive runs local embeddings and reranking and exposes both MCP and a REST API on one port. Download the model weights once with `./memoryh-server setup`.
-
-Building from source requires Rust **1.89+**. For the Python bindings use Python **3.12+** and [uv](https://docs.astral.sh/uv/).
-
-### 1. MCP Server (AI Agents)
-
-Install `memoryh-mcp` and connect it to Claude Code in two commands — zero models required out of the box:
+Install the prebuilt **`memoryh-mcp`** binary (zero models and zero Rust compiler required) and connect it to Claude Code in two commands:
 
 ```sh
-cargo install --git https://github.com/elloray/MemoryH.git --locked memoryh-server --bin memoryh-mcp
+curl -fsSL https://raw.githubusercontent.com/dumboai-studio/MemoryH/main/scripts/install.sh | bash
 claude mcp add memoryh -- memoryh-mcp --dir ~/.memoryh --namespace personal
+```
+
+Need full local semantic retrieval and reranking (`MemoryEngine` + REST API on one port)? Install the standalone **`memoryh-server`** archive (when published in [Releases](https://github.com/dumboai-studio/MemoryH/releases)) and fetch pinned local weights once — see the [MemoryH Server guide](docs/server.md) for offline ONNX (`~725 MiB`) and Apple Silicon native MLX (`~2.2 GiB`, macOS 15+) setup:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dumboai-studio/MemoryH/main/scripts/install.sh | bash -s -- --flavor engine
+memoryh-server setup        # or: memoryh-server setup mlx (Apple Silicon, macOS 15+)
+memoryh-server --dir ~/.memoryh --namespace personal
 ```
 
 <details>
@@ -234,9 +131,15 @@ uv run --script examples/mcp_agent.py recall "release checklist" --project memor
 </details>
 
 <details>
-<summary>Enable full semantic <code>MemoryEngine</code> mode in MCP</summary>
+<summary>Build MCP / Engine from source (requires Rust 1.89+)</summary>
 
-Build with `-p memoryh-server --features engine` and pass local model directories to enable dense recall, reranking, temporal filtering, and 4K verbatim evidence blocks:
+**Keyword-only Store (`memoryh-mcp`):**
+
+```sh
+cargo install --git https://github.com/dumboai-studio/MemoryH.git --locked memoryh-server --bin memoryh-mcp
+```
+
+**Full semantic `MemoryEngine` mode in MCP:**
 
 ```sh
 cargo build --release --locked -p memoryh-server --features engine
@@ -261,14 +164,40 @@ cargo build --release --locked -p memoryh-server --features engine
 
 </details>
 
-> See the [MCP Server Guide](docs/mcp.md) for HTTP transport details, idempotent retries (`request_id`), automatic tagging, and CLI flags.
+> See the [MemoryH Server guide](docs/server.md) *(English)* for standalone archives & local MLX setup, and the [MCP Server Guide](docs/mcp.md) *(zh-CN)* for HTTP transport limits, idempotent retries (`request_id`), automatic tagging, and CLI flags.
 
-### 2. Python (`memoryh_store`)
+---
 
-Install directly with `uv`:
+### Option 2: Embed the SDK Directly (In-Process)
+
+#### 1. Node.js (`@dumbo-ai/memoryh`) — Zero Compiler Required
+
+Prebuilt Node-API native modules for **macOS and Linux (ARM64 & x64)** — no Rust toolchain, Python, or install scripts needed. On Apple Silicon, the npm package also bundles the MLX adapter and ScaNN core (see [Node.js SDK & Apple Silicon setup](node/README.md#apple-silicon-setup)):
 
 ```sh
-uv pip install "git+https://github.com/elloray/MemoryH.git"
+npm install @dumbo-ai/memoryh
+```
+
+```js
+import { MemoryH } from '@dumbo-ai/memoryh'
+
+const db = await MemoryH.open('./demo', { namespace: 'work' })
+try {
+  await db.remember({ key: 'prefs.editor', body: 'Use vim' })
+  console.log(await db.recall({ query: 'editor' }))
+} finally {
+  await db.close()
+}
+```
+
+Use `MemoryH.open('./demo', { mode: 'engine' })` with `~/.memoryh/models.toml` to enable in-process semantic retrieval and reranking.
+
+#### 2. Python (`memoryh_store`)
+
+Requires Python **3.12+**. Prebuilt `abi3-py312` wheels for macOS and Linux (x86_64 & arm64) are built via [`.github/workflows/python-wheels.yml`](.github/workflows/python-wheels.yml) (install from source with `uv` in the meantime, which requires Rust **1.89+**):
+
+```sh
+uv pip install "git+https://github.com/dumboai-studio/MemoryH.git"
 ```
 
 ```python
@@ -285,19 +214,19 @@ store.close()
 ```
 
 <details>
-<summary>Full semantic <code>MemoryEngine</code> in Python (local GPU/CPU or Ollama / vLLM / OpenAI)</summary>
+<summary>Full semantic <code>MemoryEngine</code> in Python (local GPU/CPU, Apple Silicon MLX, or Ollama / vLLM / OpenAI)</summary>
 
-Build with the `engine` feature and prepare the local 2.42 GiB model stack (or route roles to Ollama / vLLM / OpenAI via env vars — see [Deployment & Routing](docs/deployment-and-routing.md)):
+Build with the `engine` feature (Rust **1.89+** and [uv](https://docs.astral.sh/uv/)) and prepare the local 2.42 GiB model stack (or route roles to Ollama / vLLM / OpenAI via env vars — see [Deployment & Routing](docs/deployment-and-routing.md)):
 
 ```sh
-git clone https://github.com/elloray/MemoryH.git && cd MemoryH
+git clone https://github.com/dumboai-studio/MemoryH.git && cd MemoryH
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install "maturin>=1.10,<2"
 maturin develop --release --features python,engine,pyo3/extension-module
 bash scripts/build-scann.sh && uv run --script scripts/prepare-ggml.py
 ```
 
-On Apple Silicon, you can use native MLX with the [same models.toml as the server](docs/server.md#use-the-same-models-in-an-sdk). Run `bash scripts/prepare-mlx.sh` in place of the GGML preparation step and open a new or compatible store with `MemoryEngine.from_config("memoryh-demo")`.
+On Apple Silicon, you can use native MLX with the [same `models.toml` as the server](docs/server.md#use-the-same-models-in-an-sdk). Run `bash scripts/prepare-mlx.sh` in place of the GGML preparation step and open a new or compatible store with `MemoryEngine.from_config("memoryh-demo")`.
 
 For agent workflows, the [embedded SDK](docs/server.md#use-the-same-models-in-an-sdk) provides the same `remember` and `recall` operations as MCP. Rust exposes `memoryh::agent::MemoryService` with the `agent` or `engine` feature. Python exposes `remember`, `recall` and `list_memories` on `MemoryEngine`. No server process is required.
 
@@ -319,11 +248,13 @@ engine.close()
 
 </details>
 
-### 3. Rust (`memoryh`)
+#### 3. Rust (`memoryh`)
+
+Requires Rust **1.89+** (Edition 2024):
 
 ```toml
 [dependencies]
-memoryh = { git = "https://github.com/elloray/MemoryH.git" }
+memoryh = { git = "https://github.com/dumboai-studio/MemoryH.git" }
 # Full semantic engine: features = ["engine"]
 ```
 
@@ -363,21 +294,132 @@ fn main() -> memoryh::Result<()> {
 }
 ```
 
-### 4. Node.js (`@dumbo-ai/memoryh`)
+---
 
-The [Node.js SDK](node/README.md) selects the native module for macOS or Linux (glibc) on ARM64 or x64. See the [installation instructions](node/README.md#install) for the workflow archive and npm releases. Use `mode: "engine"` with your existing `models.toml` for semantic retrieval. On Apple Silicon, the npm package includes the MLX adapter and ScaNN core. [Set up the Metal runtime and weights](node/README.md#apple-silicon-setup) without compiling native code.
+## Benchmarks
 
-```js
-import { MemoryH } from '@dumbo-ai/memoryh'
+### Efficiency & Latency
 
-const db = await MemoryH.open('./demo')
-try {
-  await db.remember({ key: 'prefs.editor', body: 'Use vim' })
-  console.log(await db.recall({ query: 'editor' }))
-} finally {
-  await db.close()
-}
-```
+Measured on an **Apple M4 (16 GiB)**:
+
+| Metric | Result | Notes |
+| :--- | :--- | :--- |
+| **Hot read latency (P50)** | **0.33 µs** (9.5× faster than SQLite) | In-process embedded read |
+| **Cold open (1M rows)** | **0.28–0.75 s / 135 MiB RAM** | Instant open without full replay |
+| **Vector scan (1M × 1024-dim)** | **28.6 ms** (19.5× faster than FP32) | Exact scan, **1.05 GB** RAM (vs. 4.10 GB FP32) |
+| **Compact vector storage** | **244.9 MiB** (-74.6% vs. FP32) | **492.8 MiB** total across 500 stores (-59.4% vs. 1,213.4 MiB), zero Recall@20 loss |
+
+### LongMemEval-S
+
+All 500 multi-session histories (246,918 turns) are indexed from scratch and retrieved locally on an **Apple M4 (16 GiB)** under the [EverOS evaluation protocol](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/configs/longmemeval.toml).
+
+| System | Retrieval & Delivery Unit | Reader Model | Avg Input Tokens | Overall | Task-Avg |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| **MemoryH** | Hybrid recall + window rerank + verbatim `DeliveryBlock` | GPT-5.6 Terra (`xhigh`) | **4,908** | **476/500 (95.2%)** | **96.5%** |
+| [EverOS Baseline](https://github.com/EverMind-AI/EverOS/blob/d2b74780a443c6d7304ca9aa1bfdf36fdc6d7c9b/benchmarks/README.md) | Multi-round recall, up to 20 episodes | Gemini 3.6 Flash | — | 94.0% | — |
+| [Official BM25](benchmarks/reports/longmemeval-results.md) | Session BM25, top 5 full sessions | `gpt-4o-2024-08-06` | 14,312 | 366/500 (73.2%) | 75.1% |
+
+<sub>End-to-end scores reflect each system paired with its respective reader model. Task-Avg is the unweighted mean across all six categories.</sub>
+
+| Single-Session User | Preference | Assistant | Knowledge Update | Temporal Reasoning | Multi-Session | Overall |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 69/70 (98.6%) | 30/30 (100%) | 55/56 (98.2%) | 76/78 (97.4%) | 126/133 (94.7%) | 120/133 (90.2%) | **476/500 (95.2%)** |
+
+<details>
+<summary>Detailed LongMemEval-S retrieval recall, Cleaned split comparison &amp; Yuanbao reranker ablation</summary>
+
+**Retrieval recall.** Scored separately from question answering on the 470 non-abstention questions in the original LongMemEval-S split.
+
+| Retrieval cutoff | All gold sessions found | At least one gold session found |
+| :--- | ---: | ---: |
+| **Top 5 distinct sessions** | **438/470 (93.19%)** | **462/470 (98.30%)** |
+| Top 5 raw turns | 414/470 (88.09%) | 461/470 (98.09%) |
+| Top 20 raw turns | 458/470 (97.45%) | 469/470 (99.79%) |
+
+Both cutoffs score the source session IDs of retrieved turns, not exact evidence turns. The distinct-session cutoff scans the same ranked turn list, skipping repeat sessions until it has five distinct IDs, following the [LongMemEval turn-to-session convention](https://github.com/xiaowu0162/LongMemEval/blob/main/src/retrieval/eval_utils.py#L28-L41). This accounts for 24 more all-gold hits than cutting the list at five raw turns, without changing the ranking.
+
+**Session-level recall@5: reported results**
+
+| System | LongMemEval-S release | All gold sessions | Any gold session |
+| :--- | :--- | ---: | ---: |
+| **MemoryH (local retrieval on M4)** | Cleaned | **93.19%** | **98.30%** |
+| [Palace](https://dev.to/icegaming/how-i-measure-coding-agent-memory-retrieval-including-where-it-fails-5dl3) | Cleaned | 90.0% | 98.7% |
+| [MemHouse](https://memhouse.org/docs/benchmarks/) | Cleaned | 91.7% | 99.1% |
+| [gbrain v0.60.806.0](https://github.com/garrytan/gbrain-evals/blob/main/docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md#table-3-retrieval--470-q-strict-evidence-recall5) | Cleaned | 94.89% | 99.79% |
+| [Grove](https://x-arc.ai/releases/grove/benchmark/grove-longmemeval-xarc.pdf?v=20261022#page=2) | Cleaned | 96.17% | 99.36% |
+| [Attemory (9B)](https://github.com/AttemorySystem/attemory/blob/main/benchmarks/LongMemEval.md#benchmark-results) | Cleaned | 96.38% | — |
+
+The Cleaned rows use the same named split and score 470 non-abstention questions, but retrieval setups and hardware are not matched. These are independently reported retrieval scores, not a controlled head-to-head or QA accuracy. “—” means not reported.
+
+**LongMemEval-S Cleaned retrieval and reranker ablation**
+
+We reran local retrieval on an Apple M4 (16 GiB) using the [official Cleaned split](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/blob/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json). The run covered 500 questions; retrieval scores exclude the 30 abstention questions. The full pipeline recovered all gold sessions for **438/470 (93.19%)** and any gold session for **462/470 (98.30%)** among the first five distinct sessions. Its exact evidence-turn All@5 was **348/470 (74.04%)**. No answer generation or grading was run on Cleaned.
+
+The paired replay compared BM25 + vector reciprocal-rank fusion (RRF) with Yuanbao reranking on the **same first-pass candidate pool**, before follow-up retrieval and final selection. Each recall lane took up to 128 vector and 32 BM25 hits. This isolates first-pass ranking; it does not measure the full pipeline with reranking switched off.
+
+| Retrieval metric | Fusion only | + Yuanbao | Difference | Improved / regressed |
+| :--- | ---: | ---: | ---: | ---: |
+| Distinct sessions, All@5 | 430/470 (91.49%) | 435/470 (92.55%) | +1.06 pp | 6 / 1 |
+| Distinct sessions, Any@5 | 461/470 (98.09%) | 462/470 (98.30%) | +0.21 pp | 1 / 0 |
+| Top 5 raw turns, all gold source sessions | 372/470 (79.15%) | 390/470 (82.98%) | +3.83 pp | 29 / 11 |
+| Top 5 raw turns, all exact evidence turns (`has_answer=true`) | 302/470 (64.26%) | 345/470 (73.40%) | +9.15 pp | 57 / 14 |
+
+Deltas use unrounded counts. Full-pipeline local search took 12.33 s median (22.22 s p95), excluding indexing. In the 491 replays with first-pass timing available, the increment from the fusion checkpoint to the reranked order was 7.10 s median; this is a stage measurement, not end-to-end off/on latency. Replay reproduced the archived Top 20 order on 490/500 questions. Excluding the nine planner fallbacks, distinct-session All@5 was 422 → 427 of 461, and exact evidence-turn All@5 was 293 → 337 of 461.
+
+</details>
+
+### LoCoMo
+
+Evaluated across **1,540 questions** in 10 English conversations (excluding adversarial questions), with each conversation indexed independently on an **Apple M5 Max (128 GiB)**. Following the [Mem0 LoCoMo prompts and scoring rules](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/benchmarks/locomo/run.py) with up to 200 retrieved memories per question, the reader averaged **9,263** input tokens.
+
+| System | Reader | Judge | Correct / Total | Accuracy |
+| :--- | :--- | :--- | ---: | ---: |
+| **MemoryH** | GPT-5.4 (`medium`) | GPT-5.4 (single pass) | **1,460 / 1,540** | **94.81%** |
+| [Zep](https://www.getzep.com/research/memory-benchmarks/) | GPT-5.4 (`medium`) | GPT-5.4 | 1,459 / 1,540 | 94.74% |
+| [Mem0 Platform (Top 200)](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/README.md#locomo) | Unspecified in summary | Unspecified in summary | 1,425 / 1,540 | 92.53% |
+| [ContextStream](https://www.contextstream.io/benchmarks) | Claude Opus 5.5 | GPT-4o-mini (majority of 3) | 1,474 / 1,540 | 95.71% |
+
+<sub>Percentages are calculated from each project's reported counts. Independent evaluations use different retrieval and grading settings.</sub>
+
+<details>
+<summary>LoCoMo category breakdown &amp; MemROI v9 reranking ablation (89.09%)</summary>
+
+**LoCoMo category breakdown**
+
+| Question Type | MemoryH | [Mem0 Per-Question Top 200](https://github.com/mem0ai/memory-benchmarks/blob/4b61c5d31b9c668a12b4f5e78064248a02c82d2b/results/platform/locomo_results.json) |
+| :--- | ---: | ---: |
+| Single-hop | **811 / 841 (96.43%)** | 776 / 841 (92.27%) |
+| Multi-hop | **267 / 282 (94.68%)** | 263 / 282 (93.26%) |
+| Temporal | **305 / 321 (95.02%)** | 298 / 321 (92.83%) |
+| Open-domain | **77 / 96 (80.21%)** | 73 / 96 (76.04%) |
+| **Overall** | **1,460 / 1,540 (94.81%)** | **1,410 / 1,540 (91.56%)** |
+
+<sub>Mem0's per-question file uses GPT-5 as reader and judge (1,410 correct, 129 wrong, 1 error), whereas its published summary reports 1,425 correct.</sub>
+
+**MemROI v9 — MemoryH self-test** · 24 probes, 110 scored fields per run · GPT-6.2 Sol (`low`) for answering and judging
+
+| MemoryH configuration | Literal correct / 110 | Auto-judged correct / 110 | Auto-judged accuracy |
+| :--- | ---: | ---: | ---: |
+| Keyword-only Store | 68 | 72 | 65.45% |
+| BM25 + Qwen embeddings, RRF | 74 | 82 | 74.55% |
+| **Same candidate pool + Yuanbao reranking** | **89** | **98** | **89.09%** |
+
+Yuanbao reranking added **16 correct fields (+14.55 percentage points)** over RRF with the same local candidate pool and the same cap of eight records / 4,096 tokens. The Store row is a separate baseline, not an embedding-only ablation. See the [scripts and reproduction notes](benchmarks/suites/memroi/README.md).
+
+**Published MemROI results** · same probe set · `muse-ember-1.1` setup · mean of five runs
+
+| System | Mean literal correct / 110 | Mean auto-judged correct / 110 | Auto-judged accuracy |
+| :--- | ---: | ---: | ---: |
+| Claude-Mem | 95.4 | 107.0 | 97.27% |
+| LangMem | 92.4 | 103.2 | 93.82% |
+| Hindsight | 82.2 | 89.6 | 81.45% |
+| Mem0 OSS | 61.6 | 68.2 | 62.00% |
+
+Source: [official v9 Season 1 snapshot](https://huggingface.co/datasets/memroi/memroi-benchmark/resolve/v9-season1/leaderboard/leaderboard.csv). Different model, memory configuration, and repeat count: this is context, not a head-to-head ranking. The table uses automated scoring, not the separate manual audit.
+
+</details>
+
+> Detailed kernel microbenchmarks (concurrent group commit, cache tiers, SIMD & GPU latency), run metadata, and reproduction scripts are in [docs/benchmarks.md](docs/benchmarks.md) *(zh-CN)* and the [LongMemEval-S summary](benchmarks/reports/longmemeval-s-20261214.json).
 
 ---
 
@@ -398,19 +440,21 @@ flowchart LR
 - **Derived Views & Reasoning** — Incrementally builds background summaries and runs evidence reranking and multi-hop follow-ups across sessions.
 - **Verbatim Delivery** — Packages token-budgeted original turns with exact provenance instead of lossy rewrites.
 
-> For storage layout, WAL & memory-mapped indexes, SIMD/ScaNN internals, distillation, and concurrency boundaries, see [Architecture & Retrieval](docs/architecture.md).
+> For storage layout, WAL & memory-mapped indexes, SIMD/ScaNN internals, distillation, and concurrency boundaries, see [Architecture & Retrieval](docs/architecture.md) *(zh-CN)*.
 
 ---
 
 ## Documentation
 
-| Document *(zh-CN)* | Covers |
-| :--- | :--- |
-| [Architecture & Retrieval](docs/architecture.md) | Data model, MVCC WAL, `CompactSq8`, hybrid indexes, distillation, concurrency & upgrades |
-| [MCP Server Guide](docs/mcp.md) | Shared HTTP & stdio deployment, protocol limits, idempotent retries, recall & tool reference |
-| [Deployment & Routing](docs/deployment-and-routing.md) | Metal / CUDA / ONNX setup, 4-role local/cloud LLM routing, Python callbacks & reindex migration |
-| [Benchmarks & Reproduction](docs/benchmarks.md) | LongMemEval-S, LoCoMo, `CompactSq8` comparison, kernel microbenchmarks & repro scripts |
-| [Context Consistency](docs/context-consistency.md) | Edit-time context invalidation guarantees, verification invariants & test harness |
+| Document | Language | Covers |
+| :--- | :--- | :--- |
+| [MemoryH Server & Local MLX](docs/server.md) | English | Prebuilt standalone archives, `setup` / `setup mlx`, `models.toml`, and REST API |
+| [Node.js SDK](node/README.md) | English | Prebuilt Node-API modules, TypeScript API, and Apple Silicon MLX setup |
+| [Architecture & Retrieval](docs/architecture.md) | zh-CN | Data model, MVCC WAL, `CompactSq8`, hybrid indexes, distillation, concurrency & upgrades |
+| [MCP Server Guide](docs/mcp.md) | zh-CN | Shared HTTP & stdio deployment, protocol limits, idempotent retries, recall & tool reference |
+| [Deployment & Routing](docs/deployment-and-routing.md) | zh-CN | Metal / CUDA / ONNX setup, 4-role local/cloud LLM routing, Python callbacks & reindex migration |
+| [Benchmarks & Reproduction](docs/benchmarks.md) | zh-CN | LongMemEval-S, LoCoMo, `CompactSq8` comparison, kernel microbenchmarks & repro scripts |
+| [Context Consistency](docs/context-consistency.md) | zh-CN | Edit-time context invalidation guarantees, verification invariants & test harness |
 
 ---
 
@@ -421,4 +465,4 @@ cargo test --locked --all-features
 python3 -m unittest discover -s tests
 ```
 
-Licensed under the [MIT License](LICENSE). Issues and pull requests are welcome.
+Maintained by [Dumbo AI Studio](https://github.com/dumboai-studio) (the Node.js SDK is published on npm under the `@dumbo-ai/memoryh` scope). Licensed under the [MIT License](LICENSE). Issues and pull requests are welcome.

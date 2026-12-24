@@ -5,9 +5,27 @@ build-backend = "maturin"
 [project]
 name = "memoryh-store"
 version = "0.1.0"
+description = "Embedded, MVCC-versioned memory for AI agents in Rust (Python bindings)"
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.12"
+keywords = ["ai-agent", "memory", "mvcc", "mcp", "rag", "embedded-database"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Database :: Database Engines/Servers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/dumboai-studio/MemoryH"
+Repository = "https://github.com/dumboai-studio/MemoryH"
+Issues = "https://github.com/dumboai-studio/MemoryH/issues"
 
 [tool.maturin]
 module-name = "memoryh_store"
