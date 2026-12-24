@@ -67,10 +67,8 @@ jobs:
 
           with tempfile.TemporaryDirectory() as tmp:
               store = Store(tmp)
-              store.apply([
-                  ("v1", "prefs.editor", "2026-06-01", "nano", None),
-                  ("v2", "prefs.editor", "2026-06-02", "neovim", "v1"),
-              ])
+              store.apply([("v1", "prefs.editor", "2026-06-01", "nano", None)])
+              store.apply([("v2", "prefs.editor", "2026-06-02", "neovim", "v1")])
               hits = store.retrieve([("neovim", None)], top_k=3, method="keywords")
               assert hits and hits[0]["id"] == "v2", hits
               assert hits[0]["revision"] == 2 and hits[0]["supersedes"] == "v1", hits
