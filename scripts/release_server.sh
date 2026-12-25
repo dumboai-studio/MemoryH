@@ -48,7 +48,7 @@ Ask it to save "Release sync is on Tuesday" under project.demo.release_sync.
 Update that record to Thursday. Current search finds Thursday; reading the
 old record ID still returns Tuesday. No local compiler, model or API key
 is required for the Store server. The Engine build is separate.
-https://github.com/elloray/MemoryH
+https://github.com/dumboai-studio/MemoryH
 DOC
 fi
 tar -C "$scratch" -czf "dist/$package.tar.gz" "$package"

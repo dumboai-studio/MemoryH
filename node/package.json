@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/elloray/MemoryH.git",
+    "url": "git+https://github.com/dumboai-studio/MemoryH.git",
     "directory": "node"
   },
   "type": "commonjs",

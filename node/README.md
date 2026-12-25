@@ -4,7 +4,7 @@ Use MemoryH in a Node.js process through Node-API. The addon runs storage, infer
 
 ## Install
 
-Use Node.js 20 or later and run `npm install @dumbo-ai/memoryh`. To try an unpublished build, download the `memoryh` artifact from the [Node.js SDK workflow](https://github.com/elloray/MemoryH/actions/workflows/node.yml), unzip it and install the tarball with `npm install ./dumbo-ai-memoryh-0.1.1.tgz` (adjust the filename for the version).
+Use Node.js 20 or later and run `npm install @dumbo-ai/memoryh`. To try an unpublished build, download the `memoryh` artifact from the [Node.js SDK workflow](https://github.com/dumboai-studio/MemoryH/actions/workflows/node.yml), unzip it and install the tarball with `npm install ./dumbo-ai-memoryh-0.1.1.tgz` (adjust the filename for the version).
 
 One archive contains Node-API modules for macOS and Linux (glibc, built on Ubuntu 22.04), each on ARM64 and x64. Installation needs no compiler, install scripts or extra binary downloads. The Apple Silicon build also includes the MemoryH MLX adapter and the ScaNN shared library with MemoryH's search bridge. Other targets continue to use separately configured model and retrieval libraries.
 
@@ -27,7 +27,7 @@ try {
 
 CommonJS callers can use `const { MemoryH } = require('@dumbo-ai/memoryh')`. Await a write before reading its result. Independent calls can run concurrently. Closing rejects new calls, waits for accepted calls to settle and releases the directory lock. Only one open handle or process can own a directory.
 
-The default `store` mode runs keyword retrieval without models. An existing model-bound directory opens read-only in this mode. To use semantic retrieval, install the [model runtimes and weights](https://github.com/elloray/MemoryH/blob/main/docs/server.md#choose-models-locally) and open with the same embedding configuration that created the data.
+The default `store` mode runs keyword retrieval without models. An existing model-bound directory opens read-only in this mode. To use semantic retrieval, install the [model runtimes and weights](https://github.com/dumboai-studio/MemoryH/blob/main/docs/server.md#choose-models-locally) and open with the same embedding configuration that created the data.
 
 ```js
 const db = await MemoryH.open('./data', {
@@ -49,7 +49,7 @@ setupMlxSync('./models')
 
 Setup verifies the bundled files, downloads the matching Apple MLX Metal runtime and Qwen and Yuanbao weights (about 2.2 GiB of weights), and places the adapter next to Apple's library. Downloads are pinned by SHA-256. Rerun setup after an SDK or macOS upgrade to refresh native files and reuse verified weights. The npm archive excludes the Apple runtime, weights, headers and build toolchain.
 
-Use the [MLX models.toml example](https://github.com/elloray/MemoryH/blob/main/docs/server.md#choose-models-locally) and configure paths before opening the engine. The helpers leave the process environment unchanged.
+Use the [MLX models.toml example](https://github.com/dumboai-studio/MemoryH/blob/main/docs/server.md#choose-models-locally) and configure paths before opening the engine. The helpers leave the process environment unchanged.
 
 ```js
 import { MemoryH } from '@dumbo-ai/memoryh'
@@ -93,6 +93,6 @@ A clean local build contains only the host module. To include the Apple Silicon 
 
 The `node.yml` workflow builds and tests all four targets on pull requests and manual runs. It checks the contents of the packed archive and installs it offline in a clean project.
 
-To release, set the version in `node/package.json` and push a matching tag such as `node-v0.1.1` in `elloray/MemoryH`. The tag workflow publishes the tested archive with provenance. Stable versions use `latest` and prereleases use `next`. Server tags, pull requests, forks and manual runs cannot publish this package.
+To release, set the version in `node/package.json` and push a matching tag such as `node-v0.1.1` in `dumboai-studio/MemoryH`. The tag workflow publishes the tested archive with provenance. Stable versions use `latest` and prereleases use `next`. Server tags, pull requests, forks and manual runs cannot publish this package.
 
-For the first release, a maintainer with permission to publish under `@dumbo-ai` can set a short-lived npm publishing token as the `NPM_TOKEN` Actions secret. Once the package exists, configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for `elloray/MemoryH`, workflow `node.yml`, and remove the secret.
+For the first release, a maintainer with permission to publish under `@dumbo-ai` can set a short-lived npm publishing token as the `NPM_TOKEN` Actions secret. Once the package exists, configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for `dumboai-studio/MemoryH`, workflow `node.yml`, and remove the secret.

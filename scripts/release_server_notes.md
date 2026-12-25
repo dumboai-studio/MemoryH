@@ -15,7 +15,7 @@ Set `MEMORYH_MCP_TOKEN` to a private bearer token before starting either
 build. The same process serves agents at `/mcp` and applications at
 `/memories`. Both builds support stdio when started without `--http`.
 
-[Installation and REST API](https://github.com/elloray/MemoryH/blob/@REVISION@/docs/server.md) · [MCP guide](https://github.com/elloray/MemoryH/blob/@REVISION@/docs/mcp.md)
+[Installation and REST API](https://github.com/dumboai-studio/MemoryH/blob/@REVISION@/docs/server.md) · [MCP guide](https://github.com/dumboai-studio/MemoryH/blob/@REVISION@/docs/mcp.md)
 
 The release workflow tests the unpacked packages on Apple Silicon macOS 15
 and Linux x86_64 Ubuntu 22.04 with glibc. The macOS preview is unsigned

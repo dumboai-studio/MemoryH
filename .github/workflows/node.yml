@@ -110,7 +110,7 @@ jobs:
 
   publish:
     needs: pack
-    if: github.repository == 'elloray/MemoryH' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/node-v')
+    if: github.repository == 'dumboai-studio/MemoryH' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/node-v')
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     permissions:
