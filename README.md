@@ -4,7 +4,7 @@
 
 **SQLite for AI Agent Memory — embedded, MVCC-versioned, and auditable.**
 
-[Node.js SDK](node/README.md) (`@dumbo-ai/memoryh`) · Python Bindings (`memoryh_store`) · Rust Crate (`memoryh`) · Built-in MCP Server (`memoryh-mcp`)
+[Node.js SDK](node/README.md) (`@dumbo-ai/memoryh`) · [Python SDK](#2-python-memoryh) (`memoryh`) · Rust Crate (`memoryh`) · Built-in MCP Server (`memoryh-mcp`)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -34,7 +34,7 @@ Giving AI agents reliable long-term memory usually forces a choice between opera
 - **Native MVCC & full auditability** — `Put`, `Replace`, and `Retract` commit atomically. Active queries never leak superseded facts, while every historical revision remains auditable, with `namespace` and `tags` scoping.
 - **High accuracy at low token cost** — Achieves **95.2% (476/500)** on LongMemEval-S (**97.45%** All-Gold Recall@20, ~4.9K avg input tokens) and **94.81% (1,460/1,540)** on LoCoMo with verbatim, provenance-linked evidence.
 - **Fast & compact locally** — **0.33 µs** hot reads, **0.28 s / 135 MiB** cold open at 1M rows, and **4× smaller** vector storage with zero Recall@20 loss.
-- **Adopt progressively, no Rust toolchain required** — Install prebuilt MCP/Server binaries or the prebuilt Node.js SDK without compiling Rust, start zero-model in milliseconds, or enable full local semantic recall & reranking (ONNX / Apple Silicon MLX) or any OpenAI-compatible API.
+- **Adopt progressively, no Rust toolchain required** — Install prebuilt MCP/Server binaries, the Node.js SDK (`@dumbo-ai/memoryh`), or prebuilt Python wheels (`pip install memoryh`) without compiling Rust, start zero-model in milliseconds, or enable full local semantic recall & reranking (ONNX / Apple Silicon MLX) or any OpenAI-compatible API.
 
 | | Naive Vector RAG | Cloud Memory Stacks | **MemoryH** |
 | :--- | :--- | :--- | :--- |
@@ -52,7 +52,7 @@ MemoryH can be used in **two ways** sharing the same embedded Rust core and MVCC
 | Mode | Best For | Install Without Rust Compiler |
 | :--- | :--- | :--- |
 | **1. Server / MCP** (`memoryh-mcp` / `memoryh-server`) | Claude Code, Cursor, Windsurf, Codex, or multi-agent shared HTTP & REST API | Prebuilt binaries via `scripts/install.sh` (macOS arm64, Linux x86_64) |
-| **2. Embedded SDK** (in-process `import`) | Integrating directly into Node.js, Python, or Rust applications with zero extra server | `@dumbo-ai/memoryh` ships prebuilt native addons for macOS/Linux (arm64 & x64) |
+| **2. Embedded SDK** (in-process `import`) | Integrating directly into Node.js, Python, or Rust applications with zero extra server | Prebuilt macOS/Linux (arm64 & x64) binaries via `@dumbo-ai/memoryh` (npm) and `pip install memoryh` (PyPI) |
 
 ---
 
@@ -192,12 +192,12 @@ try {
 
 Use `MemoryH.open('./demo', { mode: 'engine' })` with `~/.memoryh/models.toml` to enable in-process semantic retrieval and reranking.
 
-#### 2. Python (`memoryh_store`)
+#### 2. Python (`memoryh`)
 
-Requires Python **3.12+**. Prebuilt `abi3-py312` wheels for macOS and Linux (x86_64 & arm64) are built via [`.github/workflows/python-wheels.yml`](.github/workflows/python-wheels.yml) (install from source with `uv` in the meantime, which requires Rust **1.89+**):
+Requires Python **3.12+**. Install prebuilt `abi3-py312` wheels for macOS and Linux (x86_64 & arm64) from PyPI — no Rust compiler required:
 
 ```sh
-uv pip install "git+https://github.com/dumboai-studio/MemoryH.git"
+pip install memoryh
 ```
 
 ```python

@@ -3,7 +3,7 @@ requires = ["maturin>=1.10,<2"]
 build-backend = "maturin"
 
 [project]
-name = "memoryh-store"
+name = "memoryh"
 version = "0.1.0"
 description = "Embedded, MVCC-versioned memory for AI agents in Rust (Python bindings)"
 license = { file = "LICENSE" }

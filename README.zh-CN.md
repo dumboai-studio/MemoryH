@@ -4,7 +4,7 @@
 
 **像 SQLite 一样开箱即用的 AI Agent 嵌入式长记忆引擎 —— 原生 MVCC、可审计。**
 
-[Node.js SDK](node/README.md) (`@dumbo-ai/memoryh`) · Python 扩展 (`memoryh_store`) · Rust Crate (`memoryh`) · 内置 MCP 服务 (`memoryh-mcp`)
+[Node.js SDK](node/README.md) (`@dumbo-ai/memoryh`) · [Python SDK](#2-python-接入memoryh) (`memoryh`) · Rust Crate (`memoryh`) · 内置 MCP 服务 (`memoryh-mcp`)
 
 [English](README.md) · **简体中文**
 
@@ -34,7 +34,7 @@
 - **原生 MVCC 与全链路可审计** —— `Put`、`Replace`、`Retract` 原子提交；活跃检索自动隔离已失效版本，所有历史修订均可追溯，并原生支持 `namespace` 与 `tags` 筛选。
 - **高精度、低 Token 交付** —— 在 LongMemEval-S 取得 **95.2%（476/500）** 准确率与 **97.45%** All-Gold Recall@20（平均输入约 4.9K tokens），在 LoCoMo 取得 **94.81%（1,460/1,540）** 准确率，完整交付带原句出处的逐字证据。
 - **极致本地速度与低占用** —— **0.33 µs** 热读延迟、百万行 **0.28 s / 135 MiB** 冷启动，以及 **4× 压缩**向量存储且 Recall@20 零损失。
-- **渐进演进、免装 Rust 编译器** —— 提供预编译 Server / MCP 二进制与四平台 Node.js 原生包；默认可零模型毫秒级启动，也可按需开启本地语义召回与重排（ONNX / Apple Silicon MLX）或任意 OpenAI 兼容 API。
+- **渐进演进、免装 Rust 编译器** —— 提供预编译 Server / MCP 二进制、四平台 Node.js 原生包（`@dumbo-ai/memoryh`）及 Python 预编译 wheel（`pip install memoryh`）；默认可零模型毫秒级启动，也可按需开启本地语义召回与重排（ONNX / Apple Silicon MLX）或任意 OpenAI 兼容 API。
 
 | | 传统向量 RAG | 重型云端记忆栈 | **MemoryH** |
 | :--- | :--- | :--- | :--- |
@@ -52,7 +52,7 @@ MemoryH 提供**两种核心用法**，底层共享同一套嵌入式 Rust 内�
 | 使用形态 | 适用场景 | 免 Rust 编译器安装 |
 | :--- | :--- | :--- |
 | **方式一：启动 Server / MCP**（`memoryh-mcp` / `memoryh-server`） | 接入 Claude Code、Cursor、Windsurf、Codex，或多 Agent 共享 HTTP / REST API | 通过 `scripts/install.sh` 一行安装预编译二进制（macOS arm64、Linux x86_64） |
-| **方式二：进程内 `import` SDK** | 直接嵌入 Node.js、Python 或 Rust 应用，无需额外服务进程 | `@dumbo-ai/memoryh` 内置 macOS / Linux（arm64 & x64）原生模块，零编译直接用 |
+| **方式二：进程内 `import` SDK** | 直接嵌入 Node.js、Python 或 Rust 应用，无需额外服务进程 | `@dumbo-ai/memoryh`（npm）与 `pip install memoryh`（PyPI）均内置 macOS / Linux（arm64 & x64）预编译二进制，零编译直接用 |
 
 ---
 
@@ -192,12 +192,12 @@ try {
 
 需要进程内语义召回与重排时，传入 `{ mode: 'engine' }` 并配合 `~/.memoryh/models.toml` 即可。
 
-#### 2. Python 接入（`memoryh_store`）
+#### 2. Python 接入（`memoryh`）
 
-需要 Python **3.12+**。跨平台 `abi3-py312` 预编译 wheel（macOS / Linux x86_64 & arm64）由 [`.github/workflows/python-wheels.yml`](.github/workflows/python-wheels.yml) 构建发布；也可直接用 `uv` 从源码安装（需本机 Rust **1.89+**）：
+需要 Python **3.12+**。直接从 PyPI 安装 macOS / Linux（x86_64 & arm64）跨平台 `abi3-py312` 预编译 wheel，免装 Rust 编译器：
 
 ```sh
-uv pip install "git+https://github.com/dumboai-studio/MemoryH.git"
+pip install memoryh
 ```
 
 ```python

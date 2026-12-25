@@ -122,8 +122,8 @@ jobs:
         run: |
           tag_version="${GITHUB_REF_NAME#python-v}"
           ls -la dist/
-          ls dist/memoryh_store-"${tag_version}"-*.whl >/dev/null
-          ls dist/memoryh_store-"${tag_version}".tar.gz >/dev/null
+          ls dist/memoryh-"${tag_version}"-*.whl >/dev/null
+          ls dist/memoryh-"${tag_version}".tar.gz >/dev/null
 
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
