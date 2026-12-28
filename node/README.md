@@ -19,7 +19,8 @@ try {
     key: 'prefs.editor', body: 'Use vim', request_id: 'save-1'
   })
   const { records } = await db.recall({ query: 'editor', top_k: 3 })
-  console.log(saved.id, records)
+  if (saved.status === 'similar_found') console.log(saved.candidates)
+  else console.log(saved.id, records)
 } finally {
   await db.close()
 }
@@ -75,6 +76,8 @@ Methods accept argument objects. Operations shared with MCP return the same stru
 | `get`, `audit` | Read by key, revision or ID, inspect version history or call `audit()` for store information |
 | `put`, `replace`, `retract` | Create with an optional caller-provided ID, update or retract using `expected_id` |
 | `compact` | Run storage maintenance |
+
+For a new key, `remember` returns `duplicate` and the existing version when the body already exists in the same namespace. Engine mode may also return `similar_found`. Both report `written: false`. Review `candidates` before deciding whether to reuse or update a record. To confirm a distinct fact, repeat the same arguments with `confirm_distinct: result.confirmation_token`. A stale token cannot authorize a new write.
 
 Use a unique `request_id` for each save and reuse it only for identical retries. Check `active` on replay. Namespaces filter retrieval and listing. Keys and IDs are unique across the directory. Include the tenant or goal in keys and authorize direct reads and edits in the host application.
 

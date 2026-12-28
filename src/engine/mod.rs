@@ -4,6 +4,7 @@ mod config;
 mod context_vectors;
 mod delivery;
 mod distilled;
+mod duplicates;
 mod encoder;
 mod evidence;
 pub(crate) use evidence::role_body;
@@ -304,16 +305,41 @@ impl MemoryEngine {
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
-        self.apply_batch(mutations, None)
+        self.apply_batch(mutations, Default::default(), None)
     }
 
     /// Also reject changes to any target key since this snapshot, including
     /// retractions that occurred while the caller or the encoder was busy.
     pub fn apply_if_unchanged(&self, mutations: &[Mutation], since: u64) -> Result<u64> {
-        self.apply_batch(mutations, Some(since))
+        self.apply_batch(
+            mutations,
+            crate::storage::WriteGuard {
+                since: Some(since),
+                ..Default::default()
+            },
+            None,
+        )
     }
 
-    fn apply_batch(&self, mutations: &[Mutation], unchanged_since: Option<u64>) -> Result<u64> {
+    fn recomputer(&self) -> distilled::Recomputer<'_> {
+        distilled::Recomputer {
+            context_vectors: &self.context_vectors,
+            encoder: &self.models.encoder,
+            options: self.models.recompute,
+            cache: self.recompute_cache.as_deref(),
+        }
+    }
+
+    pub(crate) fn shared_store(&self) -> &SharedStore {
+        &self.store
+    }
+
+    pub(crate) fn apply_batch(
+        &self,
+        mutations: &[Mutation],
+        guard: crate::storage::WriteGuard,
+        cached: Option<&[f32]>,
+    ) -> Result<u64> {
         let _foreground = self.models.foreground();
         crate::metadata::validate_originals(mutations)?;
         let reservation = self
@@ -322,8 +348,8 @@ impl MemoryEngine {
         let snapshot = self.store.retrieval_snapshot()?;
         let mut sessions = snapshot.context.sessions.clone();
         let mut written = HashMap::new();
-        let batch = self.encode_turns(&snapshot, &mut sessions, &mut written, mutations)?;
-        let revision = batch.commit(&self.store, mutations, unchanged_since)?;
+        let batch = self.encode_turns(&snapshot, &mut sessions, &mut written, mutations, cached)?;
+        let revision = batch.commit(&self.store, mutations, guard)?;
         if !mutations.is_empty() {
             self.after_commit(mutations.len() > 1);
             self.refresh_changes(&snapshot, &reservation);
@@ -345,7 +371,7 @@ impl MemoryEngine {
         let result = crate::inference::ingest_encoded(
             &self.store,
             mutations,
-            |batch| self.encode_turns(&snapshot, &mut sessions, &mut written, batch),
+            |batch| self.encode_turns(&snapshot, &mut sessions, &mut written, batch, None),
             || self.after_commit(true),
         );
         self.refresh_changes(&snapshot, &reservation);
@@ -413,6 +439,7 @@ impl MemoryEngine {
         sessions: &mut SessionAnchors,
         written: &mut HashMap<String, String>,
         batch: &[Mutation],
+        cached: Option<&[f32]>,
     ) -> Result<EncodedBatch> {
         let prepared = crate::retrieval::PreparedText::batch(batch);
         let inputs = batch
@@ -444,8 +471,16 @@ impl MemoryEngine {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut encoded =
-            encode_inputs(inputs.into_iter(), |texts| self.models.encoder.embed(texts))?;
+        let mut encoded = encode_inputs(inputs.into_iter(), |texts| {
+            // Reuse the duplicate probe only for the identical model input.
+            // Session context or a role prefix can change a turn's envelope.
+            if let (Some(vector), [Mutation::Put(memory)], [text]) = (cached, batch, texts)
+                && *text == self.models.encoder.index_body(&memory.body)?.as_ref()
+            {
+                return Ok(vec![vector.to_vec()]);
+            }
+            self.models.encoder.embed(texts)
+        })?;
         encoded.prepared = prepared;
         Ok(encoded)
     }
@@ -552,12 +587,7 @@ impl MemoryEngine {
             revision: revision.revision(),
             exclude_tag: tagged.exclude_tag,
             context,
-            recomputer: Some(distilled::Recomputer {
-                context_vectors: &self.context_vectors,
-                encoder: &self.models.encoder,
-                options: self.models.recompute,
-                cache: self.recompute_cache.as_deref(),
-            }),
+            recomputer: Some(self.recomputer()),
         };
         let profile = search::run(self, &read, question, k, mode)?;
         // A selected hybrid card already represents its source records.

@@ -35,6 +35,25 @@ export interface Write extends Partial<Metadata> {
   source?: string
 }
 
+export type RememberResult =
+  | (Version & {
+      status: 'created' | 'replaced' | 'unchanged'
+      replayed?: boolean
+      active?: boolean
+    })
+  | (Version & {
+      status: 'duplicate'
+      written: false
+      replayed?: boolean
+      active?: boolean
+    })
+  | {
+      status: 'similar_found'
+      written: false
+      confirmation_token: string
+      candidates: Array<Version & { body: string }>
+    }
+
 interface QueryScope extends Scope {
   tags?: string[]
   question_date?: string
@@ -145,11 +164,9 @@ export class MemoryH {
   private constructor()
   static open(path: string, options?: OpenOptions): Promise<MemoryH>
 
-  remember(args: Write & { expected_id?: string, request_id?: string }): Promise<Version & {
-    status: 'created' | 'replaced' | 'unchanged'
-    replayed?: boolean
-    active?: boolean
-  }>
+  remember(args: Write & {
+    expected_id?: string, request_id?: string, confirm_distinct?: string
+  }): Promise<RememberResult>
   recall(args: Search & {
     project?: string, include_preferences?: boolean, max_chars?: number
   }): Promise<Hits<RecallRecord>>

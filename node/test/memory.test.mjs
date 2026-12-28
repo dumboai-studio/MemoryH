@@ -158,3 +158,18 @@ test('model-backed Chinese recall and read-only keyword reopen', { skip: !config
     await reader.close()
   }
 })
+
+test('remember reuses the matching active key without creating an alias', async t => {
+  const db = await MemoryH.open(await directory(t), { namespace: 'work' })
+  try {
+    const first = await db.remember({ key: 'first', body: 'Test both themes' })
+    const duplicate = await db.remember({ key: 'second', body: 'Test both themes' })
+    assert.equal(duplicate.status, 'duplicate')
+    assert.equal(duplicate.written, false)
+    assert.equal(duplicate.key, 'first')
+    assert.equal(duplicate.id, first.id)
+    assert.equal((await db.audit()).revision, 1)
+  } finally {
+    await db.close()
+  }
+})

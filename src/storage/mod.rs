@@ -19,6 +19,8 @@ pub use cache::CacheStats;
 use cache::{BLOCK_SIZE, BlockCache, RecordCache};
 use format::{Operation, decode_batch, decode_operation, encode_batch_with_storage};
 pub use group::SharedStore;
+#[cfg(feature = "agent")]
+pub(crate) use group::WriteGuard;
 pub(crate) use index::{Index, RecordLocation, embedding_values, owned_mutations};
 pub use journal::RevisionCursor;
 pub use log::CompactionStats;

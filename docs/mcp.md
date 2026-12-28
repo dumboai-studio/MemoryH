@@ -164,9 +164,23 @@ claude mcp add memoryh -- \
 {"name":"memory_recall","arguments":{"query":"release checklist","project":"memoryh","top_k":5,"max_chars":4000}}
 ```
 
+### 跨键去重
+
+`memory_remember` 默认在新建键之前检查同一有效命名空间的活跃原文。无需先调用搜索工具。已有键保持原来的版本检查和元数据继承规则。`memory_put`、`apply` 和批量导入仍可独立写入相同正文。
+
+| 新键检查结果 | 返回值 | 调用方如何处理 |
+| --- | --- | --- |
+| 正文逐字节相同 | `duplicate`，`written: false` | 复用返回的已有 `key`、`id` 和 `revision`。原记录的元数据不变 |
+| Engine 找到强语义匹配 | `similar_found`，`written: false` | 检查 `candidates` 中最多三条原文及其 `key`、`id` 和 `revision` |
+| 无匹配 | `created` | 保存返回的版本 ID |
+
+Store 仅检查正文是否完全相同。Engine 还使用现有的向量模型和重排器，不调用生成模型。相似度只用于提示。比如最低支持版本从 iOS 16 改为 17，若是更正，请使用候选的 `key` 和 `expected_id`，并为这次编辑分配新 `request_id`。若两条记录确实应当并存，原样重发提议，保留原 `request_id`，并将本次响应的 `confirmation_token` 作为 `confirm_distinct` 传入。示例客户端支持 `--confirm-distinct`。
+
+确认只对本次提议及已查看的候选版本有效。候选改变会返回新一轮检查结果，候选消失后旧令牌会被拒绝。检查期间可能写入请求登记旁库，`written: false` 表示原始记忆及其修订号未变。
+
 ### 幂等写入与跨重启重试
 
-- `memory_remember` 返回 `created`、`unchanged` 或 `replaced`，并附带版本 `id` 与 `revision`。相同 `key`、正文及有效元数据的重复写入不会产生新版本。编辑已知版本时传入 `expected_id`，发生冲突后应先重读再重试；仅创建不覆盖请使用 `memory_put`。
+- 常规写入返回 `created`、`unchanged` 或 `replaced`，并附带版本 `id` 与 `revision`。相同 `key`、正文及有效元数据的重复写入不会产生新版本。编辑已知版本时传入 `expected_id`，发生冲突后应先重读再重试；仅创建不覆盖请使用 `memory_put`。
 - **使用 `request_id` 安全重试**：为每次逻辑保存分配全目录唯一的 `request_id`（长度 `1–128` 字符），超时后复用相同的 `request_id` 与参数重试即可跨进程重启安全重放。重放返回原始结果，附带 `replayed: true` 以及指示该版本当前是否仍生效的 `active` 字段。
 - **冲突与复用规则**：
   - 同一 `request_id` 携带不同参数会被拒绝；参数语法错误不会占用 `request_id`。
@@ -193,7 +207,7 @@ claude mcp add memoryh -- \
 
 | 工具 | 用途 | 关键参数 |
 | --- | --- | --- |
-| `memory_remember` | 按固定键新增、去重或更正 | `key`、`body`，可选 `expected_id`、`request_id` 及元数据 |
+| `memory_remember` | 新增、跨键去重或更正 | `key`、`body`，可选 `expected_id`、`request_id`、`confirm_distinct`（Engine）及元数据 |
 | `memory_recall` | 组合任务命中、偏好与项目背景 | `query`，可选 `project`、`include_preferences`、`max_chars` 及过滤条件 |
 | `memory_put` | 仅创建新记忆（活跃键冲突则报错） | `key`、`body`，可选 `id`、`source`、`namespace`、`tags`、`session_id`、`turn_index`、`standalone`、`role`、`timestamp_ms`、`entities` |
 | `memory_replace` | 乐观并发原子更正，隐藏旧版本 | `key`、`expected_id`、`body` + 可选元数据 |

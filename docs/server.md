@@ -214,6 +214,17 @@ In Rust use `engine.graph(None, "", 20, &context)?`, `engine.graph(Some(node_id)
 
 Pass `next_after` as `after` with the same node and filters until it is absent. Limits range from 1 to 100 and exclude example nodes and the center of an expansion. Each page reports its own `revision` and `distilled_through_revision`. During catch-up, ungrouped records appear as standalone nodes. With `MEMORYH_DERIVED_VIEWS=0` only originals are available and `related` returns an empty list. Topic and entity links require summaries from the configured distiller.
 
+### Review a possible duplicate
+
+On a new key, `remember` checks active originals in the effective namespace. An identical body returns `duplicate` with the existing key and version. Engine mode also screens up to 12 vector matches and reranks them without a generation model. Calibrated rankers require cosine similarity of at least 0.80 and a log-odds score of at least 1.0. Other rankers order matches with cosine similarity of at least 0.92. These are heuristics.
+
+A `similar_found` response lists up to three candidates. Both `duplicate` and `similar_found` report `written: false`. Check the body and ID of each candidate before deciding how to proceed.
+
+- Reuse an existing record, or edit its key with its current ID as `expected_id` and a fresh `request_id`.
+- To keep both facts, repeat the original call with the same arguments and pass `confirmation_token` as `confirm_distinct`. If the candidate versions changed, review the new result. An expired token cannot authorize an update.
+
+Existing keys retain their metadata and version checks. Raw writes and bulk imports are unchanged.
+
 ## Connect both clients
 
 Give the same token to both clients. Send the header

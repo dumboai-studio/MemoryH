@@ -43,6 +43,7 @@ async def main():
     remember.add_argument("body")
     remember.add_argument("--expected-id", help="Guard an edit with the last known ID")
     remember.add_argument("--request-id", help="Unique ID for this save, reused on retries")
+    remember.add_argument("--confirm-distinct", help="Token from similar_found after reviewing its candidates")
 
     args = vars(parser.parse_args())
     port, action = args.pop("port"), args.pop("action")

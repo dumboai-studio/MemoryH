@@ -86,15 +86,24 @@ impl Backend {
         }
     }
 
-    pub(super) fn apply_if_unchanged(
+    pub(super) fn originals(&self) -> &SharedStore {
+        match self {
+            Self::Store { db, .. } => db,
+            #[cfg(feature = "engine")]
+            Self::Engine(e) => e.shared_store(),
+        }
+    }
+
+    pub(super) fn apply_guarded(
         &self,
         mutations: &[Mutation],
-        since: u64,
+        guard: crate::storage::WriteGuard,
+        _cached: Option<&[f32]>,
     ) -> crate::Result<u64> {
         match self {
-            Self::Store { db, .. } => db.apply_if_unchanged(mutations, since),
+            Self::Store { db, .. } => db.submit_prepared(mutations, None, Vec::new(), guard),
             #[cfg(feature = "engine")]
-            Self::Engine(e) => e.apply_if_unchanged(mutations, since),
+            Self::Engine(e) => e.apply_batch(mutations, guard, _cached),
         }
     }
 

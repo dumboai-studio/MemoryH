@@ -2442,3 +2442,39 @@ fn graph_browses_existing_standalone_records_and_explains_links() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn remember_review_uses_live_versions_and_never_overwrites_a_competing_create() -> Result<()> {
+    use memoryh::agent::{MemoryService, Operation};
+    let dir = tempdir()?;
+    let engine = MemoryEngine::open(
+        dir.path(),
+        Options::default(),
+        models(dir.path(), Default::default())?,
+    )?;
+    let service = MemoryService::from_engine(engine.clone())?;
+    let save =
+        |args: &serde_json::Value| service.execute(Operation::Remember, args.as_object().unwrap());
+    engine.apply(&[Mutation::Put(mem("original", "Minimum iOS 16"))])?;
+    let mut args = json!({"key":"new","body":"Minimum iOS 17", "request_id":"one"});
+    let review = save(&args).unwrap();
+    assert_eq!(review["status"], "similar_found");
+    assert_eq!(review["candidates"][0]["id"], "original");
+    args["confirm_distinct"] = review["confirmation_token"].clone();
+    engine.apply(&[Mutation::Retract {
+        key: "original".into(),
+        expected_id: "original".into(),
+    }])?;
+    assert!(save(&args).is_err());
+    assert!(engine.get("new")?.is_none());
+    engine.apply(&[Mutation::Put(mem("new", "other writer"))])?;
+    assert!(save(&args).is_err());
+    assert_eq!(engine.get("new")?.unwrap().memory.body, "other writer");
+    // The automatic slot can also confirm a reviewed create and then safely retry.
+    let mut second = json!({"key":"other", "body":"Minimum iOS 18"});
+    second["confirm_distinct"] = save(&second).unwrap()["confirmation_token"].clone();
+    let created = save(&second).unwrap();
+    assert_eq!(created["status"], "created");
+    assert_eq!(save(&second).unwrap()["id"], created["id"]);
+    Ok(())
+}

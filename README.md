@@ -118,7 +118,7 @@ uv run --script examples/mcp_agent.py recall "release checklist" --project memor
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| `memory_remember` | Create, deduplicate, or update a stable key | `key`, `body`, optional `expected_id`, `request_id`, metadata |
+| `memory_remember` | Create, [check duplicates](docs/server.md#review-a-possible-duplicate), or update a stable key | `key`, `body`, optional `expected_id`, `request_id`, `confirm_distinct` (Engine), metadata |
 | `memory_recall` | Compose ranked hits with recent preferences & project context | `query`, optional `project`, `include_preferences`, `max_chars`, filters |
 | `memory_put` | Create-only write (fails on active key conflict) | `key`, `body`, optional `id`, `source`, `namespace`, `tags`, session fields |
 | `memory_replace` | Atomically supersede a version via MVCC `expected_id` | `key`, `expected_id`, `body`, optional metadata |

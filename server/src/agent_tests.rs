@@ -890,7 +890,8 @@ fn rejected_preconditions_bind_intent_across_restart() {
     for (i, guarded) in [false, true].into_iter().enumerate() {
         for explicit in [false, true] {
             let key = format!("case-{i}-{explicit}");
-            let mut args = json!({"key":key, "body":"declined"});
+            // The fresh retries below intentionally create independent facts.
+            let mut args = json!({"key":key, "body":format!("declined {key}")});
             if explicit {
                 args["request_id"] = json!(key);
             }
@@ -1039,4 +1040,26 @@ fn initialize_fallback_and_empty_preference_suffixes() {
         .collect();
     assert!(!keys.contains(&"prefs.tea"));
     assert!(keys.contains(&"project.demo.owner"));
+}
+
+#[test]
+fn remember_reuses_identical_bodies_without_affecting_raw_put() {
+    let (_dir, server) = test_server(Some("release"));
+    let first = run(
+        &server,
+        "remember",
+        json!({"key":"checks","body":"Test dark mode."}),
+    );
+    let same = run(
+        &server,
+        "remember",
+        json!({"key":"ui","body":"Test dark mode."}),
+    );
+    assert_eq!(same["status"], "duplicate");
+    assert_eq!(same["written"], false);
+    assert_eq!(same["id"], first["id"]);
+    assert_eq!(same["key"], "checks");
+    assert_eq!(run(&server, "get", json!({"key":"ui"}))["found"], false);
+    let raw = run(&server, "put", json!({"key":"ui","body":"Test dark mode."}));
+    assert_eq!(raw["revision"], 2);
 }
