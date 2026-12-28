@@ -306,7 +306,7 @@ Measured on an **Apple M4 (16 GiB)**:
 | :--- | :--- | :--- |
 | **Hot read latency (P50)** | **0.33 µs** (9.5× faster than SQLite) | In-process embedded read |
 | **Cold open (1M rows)** | **0.28–0.75 s / 135 MiB RAM** | Instant open without full replay |
-| **Vector scan (1M × 1024-dim)** | **28.6 ms** (19.5× faster than FP32) | Exact scan, **1.05 GB** RAM (vs. 4.10 GB FP32) |
+| **Vector scan (1M × 1024-dim)** | **28.6 ms** (19.5× faster than FP32) | Pure-Rust SQ8 + SIMD exact scan, **1.05 GB** RAM (vs. 4.10 GB FP32) |
 | **Compact vector storage** | **244.9 MiB** (-74.6% vs. FP32) | **492.8 MiB** total across 500 stores (-59.4% vs. 1,213.4 MiB), zero Recall@20 loss |
 
 ### LongMemEval-S
@@ -436,7 +436,7 @@ flowchart LR
 ```
 
 - **Versioned Storage** — Embedded MVCC engine storing all state in one local directory with full revision history and crash recovery.
-- **Hybrid Recall** — Combines lexical and dense vector search with `namespace`, `tags`, and temporal filtering.
+- **Hybrid Recall** — Combines Block-Max BM25 lexical search and pure-Rust SIMD SQ8 exact vector search (no external C++ ANN index) with `namespace`, `tags`, and temporal filtering.
 - **Derived Views & Reasoning** — Incrementally builds background summaries and runs evidence reranking and multi-hop follow-ups across sessions.
 - **Verbatim Delivery** — Packages token-budgeted original turns with exact provenance instead of lossy rewrites.
 
