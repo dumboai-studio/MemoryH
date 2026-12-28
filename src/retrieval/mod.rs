@@ -457,6 +457,11 @@ impl RetrievalIndex {
             },
         );
     }
+    #[cfg(feature = "engine")]
+    pub(crate) fn live_ids(&self) -> impl Iterator<Item = &str> {
+        self.names.iter()
+    }
+
     pub(crate) fn matches_filter(&self, id: &str, filter: &MemoryFilter) -> bool {
         self.document(id)
             .is_some_and(|d| self.facets.contains(d.number, filter))

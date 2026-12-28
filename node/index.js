@@ -31,6 +31,8 @@ class MemoryH {
   remember(args) { return this.#call('remember', args) }
   recall(args) { return this.#call('recall', args) }
   search(args) { return this.#call('search', args) }
+  graph(args = {}) { return this.#call('graph', args) }
+  related(args) { return this.#call('related', args) }
   listMemories(args = {}) { return this.#call('list', args) }
   get(args) { return this.#call('get', args) }
   audit(args = {}) { return this.#call('audit', args) }

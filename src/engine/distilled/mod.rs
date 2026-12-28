@@ -1,5 +1,7 @@
 //! Searchable, versioned rewrites of small dialogue windows.
 mod atom_index;
+mod graph;
+pub use graph::{GraphEdge, GraphNode, GraphPage, RelatedMemory, RelationReason};
 mod rollup;
 mod worker;
 pub use rollup::FacetDomain;
@@ -340,6 +342,8 @@ pub(super) struct Snapshot {
     latest_sources: im::OrdSet<(i64, String)>,
     calendar: Calendar,
     by_domain: im::HashMap<FacetDomain, im::OrdSet<String>>,
+    // Only Graph Beta needs the reverse path from original versions to summaries.
+    by_source: Option<im::HashMap<String, im::OrdSet<String>>>,
     by_topic: im::HashMap<String, im::OrdSet<String>>,
     by_entity: im::HashMap<String, im::OrdSet<String>>,
     by_event_domain: im::HashMap<FacetDomain, im::OrdSet<String>>,

@@ -76,7 +76,68 @@ test('invalid model settings cannot silently open a keyword store', async t => {
   await assert.rejects(MemoryH.open(dir, { mode: 'engine', config }), /missing.toml/)
 })
 
+test('Graph Beta cannot open a store as an engine or bypass the store guard', async t => {
+  const dir = await directory(t)
+  await assert.rejects(MemoryH.open(dir, { graph: true }), /requires engine mode/)
+  const db = await MemoryH.open(dir)
+  try {
+    await assert.rejects(db.graph(), /requires engine mode/)
+    await assert.rejects(db.related({ memory_id: 'a' }), /requires engine mode/)
+  } finally {
+    await db.close()
+  }
+})
+
 const config = process.env.MEMORYH_TEST_NODE_CONFIG
+
+test('Graph Beta uses the engine scope, checks arguments and drains before close', { skip: !config }, async t => {
+  const dir = await directory(t)
+  // Keep the fixture ungrouped even on hosts configured for background distillation.
+  const original = process.env.MEMORYH_DERIVED_VIEWS
+  process.env.MEMORYH_DERIVED_VIEWS = '0'
+  t.after(() => {
+    if (original === undefined) delete process.env.MEMORYH_DERIVED_VIEWS
+    else process.env.MEMORYH_DERIVED_VIEWS = original
+  })
+  const options = { mode: 'engine', namespace: 'work', config }
+  const db = await MemoryH.open(dir, { ...options, graph: true })
+  try {
+    await db.put({ id: 'a', key: 'work/a', body: 'Atlas checkout', tags: ['ui'], timestamp_ms: 25 })
+    await db.put({ id: 'b', key: 'work/b', body: 'Composer layout' })
+    await db.put({ id: 'c', key: 'personal', body: 'Private note', namespace: null })
+    const first = await db.graph({ limit: 1 })
+    assert.equal(first.next_after, 'memory:a')
+    assert.equal(first.nodes[0].memory_id, 'a')
+    assert.deepEqual((await db.graph({ after: first.next_after })).nodes.map(n => n.memory_id), ['b'])
+    assert.deepEqual((await db.graph({ namespace: null })).nodes.map(n => n.memory_id), ['c'])
+    assert.deepEqual((await db.graph({ node_id: 'memory:c' })).nodes, [])
+    assert.deepEqual((await db.graph({ tags: ['ui'], as_of_ms: 24 })).nodes, [])
+    assert.deepEqual((await db.graph({ node_id: 'memory:a', tags: ['ui'], as_of_ms: 25 })).nodes, first.nodes)
+    assert.deepEqual(await db.related({ memory_id: 'a' }), [])
+    await assert.rejects(db.graph({ namespce: 'work' }), /namespce/)
+    await assert.rejects(db.graph({ question_date: 'bad' }), /question_date/)
+    await assert.rejects(db.graph({ limit: 101 }), /limit/)
+    await assert.rejects(db.related({ node_id: 'memory:a' }), /node_id/)
+    await assert.rejects(db.related({}), /memory_id/)
+    const pending = db.graph()
+    const closing = db.close()
+    assert.equal((await pending).nodes.length, 2)
+    await closing
+    await assert.rejects(db.graph(), /closed/)
+  } finally {
+    await db.close()
+  }
+
+  const off = await MemoryH.open(dir, { ...options, graph: false })
+  try {
+    await assert.rejects(off.graph(), /Graph Beta is disabled/)
+    await assert.rejects(off.related({ memory_id: 'a' }), /Graph Beta is disabled/)
+    assert.equal((await off.listMemories()).records.length, 2)
+  } finally {
+    await off.close()
+  }
+})
+
 test('model-backed Chinese recall and read-only keyword reopen', { skip: !config }, async t => {
   const dir = await directory(t)
   const db = await MemoryH.open(dir, { mode: 'engine', config })
