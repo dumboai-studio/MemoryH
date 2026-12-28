@@ -42,12 +42,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(v) = env::var_os("MEMORYH_EVAL_KEYWORD_LIMIT") {
         options.keyword_limit = v.to_string_lossy().parse()?;
     }
-    if let Some(v) = env::var_os("MEMORYH_EVAL_EXACT_THRESHOLD") {
-        options.exact_threshold = v.to_string_lossy().parse()?;
-    }
-    if let Some(v) = env::var_os("MEMORYH_EVAL_PROBES") {
-        options.partitions_to_search = Some(v.to_string_lossy().parse()?);
-    }
     let models = EngineModels::load(encoder, reranker, runtime, 2)?.with_recall_options(options);
     let dir = tempfile::tempdir()?;
     let store = MemoryEngine::open(dir.path(), Options::default(), models.clone())?;
@@ -156,8 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         json!({"cases":cases,"reopened":reopen_checks.len(),"rounds":rounds,
-            "recall":{"vector_limit":options.vector_limit,"keyword_limit":options.keyword_limit,
-            "exact_threshold":options.exact_threshold,"partitions_to_search":options.partitions_to_search}})
+            "recall":{"vector_limit":options.vector_limit,"keyword_limit":options.keyword_limit}})
     );
     Ok(())
 }

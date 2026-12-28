@@ -12,7 +12,6 @@ use super::{
     RecomputeOptions, RerankAdapter, adapters, distilled, llm, splitter, yuanbao,
 };
 use crate::inference::inference_error;
-use crate::retrieval::scann::ScannLibrary;
 use crate::{Result, Store};
 
 use crate::storage::binding::{BUILTIN, CUSTOM, LEGACY};
@@ -34,7 +33,6 @@ pub struct EngineModels {
     pub(super) ranker_dir: PathBuf,
     pub(super) instruction: String,
     pub(super) splitter: splitter::Splitter,
-    pub(super) scann_library: PathBuf,
     pub(super) recall: RecallOptions,
     pub(super) recompute: RecomputeOptions,
     derived_views: Option<bool>,
@@ -130,13 +128,7 @@ impl EngineModels {
         self
     }
 
-    /// Override the native ScaNN library location before opening a store.
-    pub fn with_scann(mut self, library: impl AsRef<Path>) -> Result<Self> {
-        self.scann_library = std::path::absolute(library)?;
-        Ok(self)
-    }
-
-    /// Configure Qwen3.5-2B and ScaNN alongside the resident ONNX models.
+    /// Configure Qwen3.5-2B alongside the resident ONNX models.
     pub fn load(
         encoder: impl AsRef<Path>,
         reranker: impl AsRef<Path>,
@@ -275,7 +267,6 @@ impl EngineModels {
             ranker_dir: ranker_path,
             instruction: task_instruction,
             splitter,
-            scann_library: ScannLibrary::default_path(),
             recall: RecallOptions::default(),
             recompute: recompute_from_env()?,
             derived_views: None,

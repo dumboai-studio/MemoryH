@@ -8,7 +8,7 @@ export MEMORYH_MCP_TOKEN="$(openssl rand -hex 32)"
 ./memoryh-server --http 127.0.0.1:8787 --dir "$HOME/.memoryh" --namespace demo
 ```
 
-The `memoryh-server-…` archive contains the Engine binary, ONNX Runtime, ScaNN,
+The `memoryh-server-…` archive contains the Engine binary, ONNX Runtime,
 a model installer and third-party notices. The smaller `memoryh-mcp-…` archive
 runs the same HTTP API in keyword-only Store mode. Both support stdio MCP when
 started without `--http`. Only one process can own a data directory.
@@ -171,8 +171,6 @@ Python runs inference in the extension process without `mlx`, `mlx-lm`
 or a worker process. For standalone use set `MEMORYH_QUERY_PLANNING=0` and
 `MEMORYH_DERIVED_VIEWS=0` when no generation service is configured.
 For ONNX roles, set `ONNX_RUNTIME_LIB` to the ONNX Runtime library.
-For large stores, build ScaNN with `bash scripts/build-scann.sh` or set
-`MEMORYH_SCANN_LIB` to the native library from the server archive.
 
 Without a config file or model directories, opening an engine reports an
 error. The server and Node.js SDK can still open in store mode. Existing `EngineModels::load`
@@ -245,8 +243,7 @@ cargo build --locked --release -p memoryh-server
 cargo build --locked --release -p memoryh-server --features engine
 ```
 
-For a release build, run `bash scripts/build-scann.sh` with uv available,
-build the Engine binary above, then run the command below with
+For a release build, build the Engine binary above, then run the command below with
 `PLATFORM=macos-arm64` or `PLATFORM=linux-x86_64` on a matching host.
 The packaging script verifies the runtime, unpacks the archive and uses a
 Python standard-library client to test MCP and REST together.

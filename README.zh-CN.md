@@ -172,7 +172,7 @@ cargo build --release --locked -p memoryh-server --features engine
 
 #### 1. Node.js (`@dumbo-ai/memoryh`) —— 免编译直接用
 
-内置 **macOS 与 Linux（ARM64 / x64）** 四个平台的 Node-API 原生模块，无需 Rust 编译器、Python 或构建脚本。Apple Silicon 版本还内置 MLX 适配库与 ScaNN 检索库（详见 [Node.js SDK 与 Apple Silicon 配置](node/README.md#apple-silicon-setup)）：
+内置 **macOS 与 Linux（ARM64 / x64）** 四个平台的 Node-API 原生模块，无需 Rust 编译器、Python 或构建脚本。Apple Silicon 版本还内置 MLX 适配库（详见 [Node.js SDK 与 Apple Silicon 配置](node/README.md#apple-silicon-setup)）：
 
 ```sh
 npm install @dumbo-ai/memoryh
@@ -223,7 +223,7 @@ git clone https://github.com/dumboai-studio/MemoryH.git && cd MemoryH
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install "maturin>=1.10,<2"
 maturin develop --release --features python,engine,pyo3/extension-module
-bash scripts/build-scann.sh && uv run --script scripts/prepare-ggml.py
+uv run --script scripts/prepare-ggml.py
 ```
 
 Apple Silicon 可使用原生 MLX，与 Server [共用 `models.toml`](docs/server.md#use-the-same-models-in-an-sdk)。将准备 GGML 的步骤换成 `bash scripts/prepare-mlx.sh`，再用 `MemoryEngine.from_config("memoryh-demo")` 打开新库或使用相同 MLX 向量空间的已有库。
@@ -440,7 +440,7 @@ flowchart LR
 - **派生视图与推理** —— 后台增量提炼结构化摘要，在跨会话复杂提问时执行证据重排与多跳追索。
 - **逐字交付** —— 在上下文预算内组装带原句出处的原始对话证据，避免有损改写。
 
-> 关于底层文件格式、WAL 与内存映射索引、SIMD / ScaNN 实现、蒸馏机制与并发边界，详见[架构与检索原理](docs/architecture.md)。
+> 关于底层文件格式、WAL 与内存映射索引、SIMD / SQ8 实现、蒸馏机制与并发边界，详见[架构与检索原理](docs/architecture.md)。
 
 ---
 

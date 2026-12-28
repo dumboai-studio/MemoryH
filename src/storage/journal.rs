@@ -16,7 +16,7 @@ use std::{
 pub struct RevisionCursor {
     pub(crate) position: Location,
     pub(crate) revision: u64,
-    // Retain the physical checksum for ScaNN and pre-upgrade JSON cursors.
+    // Retain the physical checksum for pre-upgrade JSON cursors.
     hash: u32,
     #[serde(default)]
     mutation_hash: Option<u32>,

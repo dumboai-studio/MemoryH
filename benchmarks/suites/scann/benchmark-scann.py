@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare local models, run the default 21-question Qwen/ScaNN pipeline and report quality and latency."""
+"""Prepare local models, run the default 21-question Qwen retrieval pipeline and report quality and latency."""
 
 import argparse
 import hashlib
@@ -126,19 +126,6 @@ def prepare(models, example="scann_benchmark", target_dir=None):
                 "Set ONNX_RUNTIME_LIB to the local CPU ONNX Runtime library"
             )
         subprocess.run(["bash", ROOT / "scripts/build-onnxruntime-cpu.sh"], check=True)
-    if "MEMORYH_SCANN_LIB" in os.environ:
-        lib = Path(os.environ["MEMORYH_SCANN_LIB"]).resolve(strict=True)
-    else:
-        subprocess.run([ROOT / "scripts/build-scann.sh", DEPS], check=True)
-        lib = (
-            DEPS
-            / "build"
-            / (
-                "libscann_core.dylib"
-                if platform.system() == "Darwin"
-                else "libscann_core.so"
-            )
-        )
     subprocess.run(
         [
             "cargo",
@@ -154,7 +141,7 @@ def prepare(models, example="scann_benchmark", target_dir=None):
         cwd=ROOT,
         check=True,
     )
-    return llama, path, lib, runtime
+    return llama, path, runtime
 
 
 @contextmanager
@@ -227,8 +214,8 @@ def local_splitter(binary, model, out, *, slots=None, cache_prompt=True, context
                     proc.wait()
 
 
-def run_benchmark(models, lib, address, runtime, rounds, out, args):
-    print(f"Running MemoryH retrieval + ScaNN ({rounds} rounds)", flush=True)
+def run_benchmark(models, address, runtime, rounds, out, args):
+    print(f"Running MemoryH retrieval ({rounds} rounds)", flush=True)
     cmd = [
         ROOT / "target/release/examples/scann_benchmark",
         models / "qwen",
@@ -238,15 +225,12 @@ def run_benchmark(models, lib, address, runtime, rounds, out, args):
     ]
     env = {
         **os.environ,
-        "MEMORYH_SCANN_LIB": str(lib),
         "MEMORYH_SPLITTER_ADDR": address,
     }
     env["MEMORYH_EVAL_FIXTURE"] = str(args.fixture)
     for field, key in [
         ("vector_limit", "VECTOR_LIMIT"),
         ("keyword_limit", "KEYWORD_LIMIT"),
-        ("exact_threshold", "EXACT_THRESHOLD"),
-        ("probes", "PROBES"),
     ]:
         if (value := getattr(args, field)) is not None:
             env["MEMORYH_EVAL_" + key] = str(value)
@@ -364,7 +348,7 @@ def summary(run, out, fixture_path):
     lines = [
         "# MemoryH 中文检索复测",
         "",
-        "Qwen3-Embedding-0.6B 编码，BM25 和 ScaNN 独立召回，Yuanbao-Reranker-0.6B 对去重候选重排。",
+        "Qwen3-Embedding-0.6B 编码，BM25 和 SQ8 向量独立召回，Yuanbao-Reranker-0.6B 对去重候选重排。",
         "",
         f"候选池找齐 {counts['candidate_all']}/{len(questions)}，Top 1 命中 {counts['top1']}/{len(questions)}，Top 3 找齐 {counts['top3']}/{len(questions)}，Top 5 找齐 {counts['top5']}/{len(questions)}。重开后核对 {counts['reopened']} 题。",
         "",
@@ -417,8 +401,6 @@ def main():
     p.add_argument("--fixture", type=Path, default=ROOT / "benchmarks/fixtures/cases.json")
     p.add_argument("--vector-limit", type=int)
     p.add_argument("--keyword-limit", type=int)
-    p.add_argument("--exact-threshold", type=int)
-    p.add_argument("--probes", type=int)
     args = p.parse_args()
     if args.rounds < 0:
         p.error("--rounds must be nonnegative (0 checks quality only)")
@@ -428,9 +410,9 @@ def main():
     shutil.copyfile(args.fixture, fixture_copy)
     args.fixture = fixture_copy
     print("Run directory:", out, flush=True)
-    binary, model, lib, runtime = prepare(models)
+    binary, model, runtime = prepare(models)
     with local_splitter(binary, model, out) as address:
-        run = run_benchmark(models, lib, address, runtime, args.rounds, out, args)
+        run = run_benchmark(models, address, runtime, args.rounds, out, args)
     summary(run, out, args.fixture)
 
 

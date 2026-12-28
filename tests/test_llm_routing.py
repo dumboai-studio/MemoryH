@@ -338,7 +338,7 @@ class HostInferenceTest(unittest.TestCase):
             finally:
                 engine.close()
 
-    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension, ScaNN and tokenizers")
+    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension and tokenizers")
     def test_host_inference_with_only_tokenizers(self):
         from memoryh_store import FP16_MARKER, MemoryEngine
 

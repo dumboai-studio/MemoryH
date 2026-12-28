@@ -172,7 +172,7 @@ cargo build --release --locked -p memoryh-server --features engine
 
 #### 1. Node.js (`@dumbo-ai/memoryh`) — Zero Compiler Required
 
-Prebuilt Node-API native modules for **macOS and Linux (ARM64 & x64)** — no Rust toolchain, Python, or install scripts needed. On Apple Silicon, the npm package also bundles the MLX adapter and ScaNN core (see [Node.js SDK & Apple Silicon setup](node/README.md#apple-silicon-setup)):
+Prebuilt Node-API native modules for **macOS and Linux (ARM64 & x64)** — no Rust toolchain, Python, or install scripts needed. On Apple Silicon, the npm package also bundles the MLX adapter (see [Node.js SDK & Apple Silicon setup](node/README.md#apple-silicon-setup)):
 
 ```sh
 npm install @dumbo-ai/memoryh
@@ -223,7 +223,7 @@ git clone https://github.com/dumboai-studio/MemoryH.git && cd MemoryH
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install "maturin>=1.10,<2"
 maturin develop --release --features python,engine,pyo3/extension-module
-bash scripts/build-scann.sh && uv run --script scripts/prepare-ggml.py
+uv run --script scripts/prepare-ggml.py
 ```
 
 On Apple Silicon, you can use native MLX with the [same `models.toml` as the server](docs/server.md#use-the-same-models-in-an-sdk). Run `bash scripts/prepare-mlx.sh` in place of the GGML preparation step and open a new or compatible store with `MemoryEngine.from_config("memoryh-demo")`.
@@ -440,7 +440,7 @@ flowchart LR
 - **Derived Views & Reasoning** — Incrementally builds background summaries and runs evidence reranking and multi-hop follow-ups across sessions.
 - **Verbatim Delivery** — Packages token-budgeted original turns with exact provenance instead of lossy rewrites.
 
-> For storage layout, WAL & memory-mapped indexes, SIMD/ScaNN internals, distillation, and concurrency boundaries, see [Architecture & Retrieval](docs/architecture.md) *(zh-CN)*.
+> For storage layout, WAL & memory-mapped indexes, SIMD/SQ8 internals, distillation, and concurrency boundaries, see [Architecture & Retrieval](docs/architecture.md) *(zh-CN)*.
 
 ---
 

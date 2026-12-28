@@ -587,37 +587,6 @@ impl VectorRows {
         }
     }
 
-    #[cfg(feature = "engine")]
-    pub(super) fn pack(
-        &self,
-        count: usize,
-        dim: usize,
-        number: impl Fn(u64) -> u64,
-    ) -> crate::Result<(Vec<u64>, memmap2::Mmap)> {
-        use std::io::Write;
-        let mut ids = Vec::with_capacity(count);
-        let file = tempfile::tempfile()?;
-        let mut values = std::io::BufWriter::new(&file);
-        for (&key, block) in &self.blocks {
-            let rows = block.values.full();
-            for (i, (live, row)) in block
-                .live_rows
-                .iter()
-                .zip(rows.chunks_exact(dim))
-                .enumerate()
-            {
-                if *live {
-                    ids.push(number(key * ROWS as u64 + i as u64 + 1));
-                    values.write_all(bytemuck::cast_slice(row))?;
-                }
-            }
-        }
-        values.flush()?;
-        // The anonymous file cannot be changed after this writer is dropped.
-        drop(values);
-        Ok((ids, unsafe { memmap2::Mmap::map(&file)? }))
-    }
-
     pub fn get(&self, generation: u64, dim: usize) -> Cow<'_, [f32]> {
         let (key, row) = slot(generation);
         self.blocks[&key].values.row(row, dim)
@@ -987,20 +956,13 @@ mod tests {
 
     #[test]
     #[cfg(feature = "engine")]
-    #[ignore = "requires the native ScaNN shared library"]
-    fn broad_namespace_uses_scann_and_sparse_or_underfilled_lanes_scan_matching_rows() {
-        use crate::retrieval::{
-            RetrievalIndex,
-            scann::{RecallOptions, ScannBase, ScannLibrary},
-        };
+    fn namespace_and_tag_filters_scan_matching_rows() {
+        use crate::retrieval::{RecallOptions, RetrievalIndex};
         use crate::{MemoryFilter, MemoryMeta, Query};
         let opts = RecallOptions {
             vector_limit: 8,
-            exact_threshold: 16,
-            partitions_to_search: Some(32),
             ..Default::default()
         };
-        let lib = ScannLibrary::load(&ScannLibrary::default_path(), opts).unwrap();
         let mut index = RetrievalIndex::default();
         for n in 0..128 {
             let angle = n as f32 * 0.02;
@@ -1016,8 +978,6 @@ mod tests {
             };
             index.set_facets(&id, &id, "", Some(&meta));
         }
-        let base = ScannBase::build(&lib, &index).unwrap();
-        assert!(base.partitioned_for(&index, opts));
         let mut q = [0.; 32];
         q[0] = 1.;
         let hits = |filter: MemoryFilter| {
@@ -1027,8 +987,7 @@ mod tests {
                         text: "",
                         embedding: Some(&q),
                     }],
-                    &lib,
-                    &base,
+                    opts,
                     &filter,
                 )
                 .unwrap();
@@ -1042,7 +1001,7 @@ mod tests {
                 .vectors
                 .blocks
                 .values()
-                .all(|b| b.quantized.get().is_none())
+                .any(|b| b.quantized.get().is_some())
         );
         assert_eq!(
             hits(MemoryFilter {
@@ -1050,13 +1009,6 @@ mod tests {
                 namespace: None
             }),
             ids(96..104)
-        );
-        assert!(
-            index
-                .vectors
-                .blocks
-                .values()
-                .any(|b| b.quantized.get().is_some())
         );
         assert_eq!(
             hits(MemoryFilter {

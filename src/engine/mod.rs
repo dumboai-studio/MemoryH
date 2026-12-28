@@ -24,8 +24,7 @@ mod splitter;
 mod tests;
 mod yuanbao;
 
-pub use crate::retrieval::scann::RecallOptions;
-pub use crate::retrieval::{RecallHit, RecomputeOptions, VariantRecall};
+pub use crate::retrieval::{RecallHit, RecallOptions, RecomputeOptions, VariantRecall};
 #[cfg(feature = "python")]
 pub(crate) use adapters::embedding_from_env;
 pub use adapters::{
@@ -43,7 +42,6 @@ pub use yuanbao::MEMORY_INSTRUCTION;
 
 use crate::inference::{EncodedBatch, encode_inputs};
 use crate::retrieval::context::SessionAnchors;
-use crate::retrieval::scann::{ScannLibrary, VectorIndex};
 use crate::{Mutation, Options, Query, Record, Result, SharedStore, Store};
 use inventory::{CachedInventory, select_inventory};
 #[cfg(test)]
@@ -223,7 +221,6 @@ pub struct MemoryEngine {
     context_vectors: Arc<context_vectors::ContextVectors>,
     recompute_cache: Option<Arc<distilled::RecomputeCache>>,
     store: SharedStore,
-    scann: Arc<VectorIndex>,
     models: EngineModels,
     writers: Arc<SessionWriters>,
     distilled: Option<Arc<distilled::Distiller>>,
@@ -232,7 +229,7 @@ pub struct MemoryEngine {
 impl MemoryEngine {
     pub fn open(path: impl AsRef<Path>, options: Options, models: EngineModels) -> Result<Self> {
         let path = path.as_ref();
-        let scann = ScannLibrary::load(&models.scann_library, models.recall)?;
+        models.recall.validate()?;
         let mut store = Store::open(path, options)?;
         bind_model(
             path,
@@ -242,13 +239,11 @@ impl MemoryEngine {
         )?;
         store.mark_model_bound();
         let store = store.into_shared();
-        let scann = Arc::new(VectorIndex::open(store.clone(), scann)?);
         let distilled = if models.derived_views_enabled()? {
             Some(Arc::new(distilled::Distiller::open(
                 path,
                 store.clone(),
                 models.clone(),
-                scann.library.clone(),
             )?))
         } else {
             None
@@ -258,7 +253,6 @@ impl MemoryEngine {
         Ok(Self {
             store,
             distilled,
-            scann,
             writers: Arc::default(),
             token_cache: Arc::default(),
             context_vectors: Arc::new(context_vectors::ContextVectors::new(
@@ -293,11 +287,7 @@ impl MemoryEngine {
         &self,
         options: crate::CompactionOptions,
     ) -> Result<crate::CompactionStats> {
-        let stats = self.store.compact_vectors_with(options)?;
-        if stats.compacted_segments > 0 {
-            self.scann.after_commit();
-        }
-        Ok(stats)
+        self.store.compact_vectors_with(options)
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
@@ -398,7 +388,6 @@ impl MemoryEngine {
     }
 
     fn after_commit(&self, bulk: bool) {
-        self.scann.after_commit();
         if let Some(d) = &self.distilled {
             d.notify(bulk);
         }
@@ -536,14 +525,12 @@ impl MemoryEngine {
         }
         let snapshot = snapshot.for_query(context, tagged.exclude_tag);
         side.restrict_time(context, &snapshot);
-        let base = self.scann.current();
         let read = distilled::ReadSnapshot {
             distiller: self.distilled.as_deref(),
             raw: &snapshot,
             source: &self.store,
             side: &side,
-            library: &self.scann.library,
-            base: &base,
+            recall: self.models.recall,
             heads: &heads,
             source_heads: &source_heads,
             revision: revision.revision(),

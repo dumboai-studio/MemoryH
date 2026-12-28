@@ -46,7 +46,7 @@ models = assets / "target/memoryh-models"
 ggml = assets / "target/qwen-ggml-q8"
 server = assets / "target/scann-eval/deps/llama/llama-server"
 planner = models / "splitter" / bench.GGUF
-for file in (server, planner, runner.scann_library(), *runner.ggml_assets(ggml, "qwen-embedding.gguf"),
+for file in (server, planner, *runner.ggml_assets(ggml, "qwen-embedding.gguf"),
              *runner.ggml_assets(ggml, "yuanbao.gguf"), models / "qwen/tokenizer.json",
              models / "yuanbao/tokenizer.json"):
     if not file.is_file():

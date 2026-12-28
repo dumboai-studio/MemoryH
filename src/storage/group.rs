@@ -391,7 +391,7 @@ impl SharedStore {
             .ok_or(Error::RecoveryRequired)
     }
 
-    #[cfg(feature = "engine")]
+    #[cfg(all(feature = "engine", test))]
     pub(crate) fn retrieval_with_heads(
         &self,
     ) -> Result<(

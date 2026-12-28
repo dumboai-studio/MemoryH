@@ -12,8 +12,6 @@ mod numbers;
 #[cfg(feature = "engine")]
 mod refine;
 mod rows;
-#[cfg(feature = "engine")]
-pub(crate) mod scann;
 pub(crate) mod sealed;
 #[cfg(test)]
 mod tests;
@@ -24,8 +22,6 @@ use fusion::{fuse, merge_variants, ranked, top_scores};
 #[cfg(feature = "engine")]
 pub use rows::RecomputeOptions;
 pub(crate) use rows::WalVectorSource;
-#[cfg(feature = "engine")]
-use scann::{ScannBase, ScannLibrary};
 use std::collections::{BTreeSet, HashMap, HashSet};
 pub use text::query_variants;
 pub(crate) use text::{PreparedText, SEGMENTER, dot, normalize, normalized_text, tokenize};
@@ -56,6 +52,34 @@ pub enum SearchMethod {
     Keywords,
     Flat,
     Tree,
+}
+
+/// Each query variant independently retrieves up to these limits before ID deduplication.
+#[cfg(feature = "engine")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecallOptions {
+    pub vector_limit: usize,
+    pub keyword_limit: usize,
+}
+
+#[cfg(feature = "engine")]
+impl Default for RecallOptions {
+    fn default() -> Self {
+        Self {
+            vector_limit: 128,
+            keyword_limit: 32,
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+impl RecallOptions {
+    pub(crate) fn validate(self) -> Result<()> {
+        if self.vector_limit == 0 || self.keyword_limit == 0 {
+            return Err(Error::InvalidQuery("recall limits must be positive".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -793,35 +817,31 @@ impl RetrievalIndex {
     pub(crate) fn candidates(
         &self,
         queries: &[Query<'_>],
-        lib: &ScannLibrary,
-        base: &ScannBase,
+        options: RecallOptions,
     ) -> Result<RecallPool> {
-        self.candidates_filtered(queries, lib, base, &MemoryFilter::default())
+        self.candidates_filtered(queries, options, &MemoryFilter::default())
     }
 
     #[cfg(feature = "engine")]
     pub(crate) fn candidates_filtered(
         &self,
         queries: &[Query<'_>],
-        lib: &ScannLibrary,
-        base: &ScannBase,
+        options: RecallOptions,
         filter: &MemoryFilter,
     ) -> Result<RecallPool> {
-        self.candidates_at_limits(queries, lib.options, base, filter)
+        self.candidates_at_limits(queries, options, filter)
     }
 
     #[cfg(feature = "engine")]
     fn candidates_at_limits(
         &self,
         queries: &[Query<'_>],
-        options: scann::RecallOptions,
-        base: &ScannBase,
+        options: RecallOptions,
         filter: &MemoryFilter,
     ) -> Result<RecallPool> {
         self.candidates_with_recompute(
             queries,
             options,
-            base,
             filter,
             RecomputeOptions {
                 max_recompute: 0,
@@ -837,13 +857,11 @@ impl RetrievalIndex {
     pub(crate) fn candidates_matching(
         &self,
         queries: &[Query<'_>],
-        lib: &ScannLibrary,
-        base: &ScannBase,
+        limits: RecallOptions,
         filter: &MemoryFilter,
         mut eligible: impl FnMut(&str) -> bool,
     ) -> Result<RecallPool> {
-        let limits = lib.options;
-        let mut pool = self.candidates_at_limits(queries, limits, base, filter)?;
+        let mut pool = self.candidates_at_limits(queries, limits, filter)?;
         let cap = self.count.min(i32::MAX as usize);
         let mut removed = false;
         let mut refill = |hits: &mut Vec<RecallHit>, scanned: usize, limit: usize| {
@@ -882,7 +900,7 @@ impl RetrievalIndex {
                     embedding: if vector { queries[i].embedding } else { None },
                 })
                 .collect();
-            let more = self.candidates_at_limits(&retry, options, base, filter)?;
+            let more = self.candidates_at_limits(&retry, options, filter)?;
             pool.vector_time += more.vector_time;
             let mut next = Vec::new();
             for ((i, vector, keyword), more) in pending.into_iter().zip(more.lanes) {
@@ -913,19 +931,9 @@ impl RetrievalIndex {
 
     /// A discarded whole-question probe must not spend any document encoder
     /// budget. Wait for all variants when an exact scan could need refinement.
-    /// An unrestricted partitioned search cannot fall back to such a scan.
     #[cfg(feature = "engine")]
-    pub(crate) fn can_probe(
-        &self,
-        base: &ScannBase,
-        options: scann::RecallOptions,
-        filter: &MemoryFilter,
-        max_recompute: usize,
-    ) -> bool {
-        self.scoped_rows.is_empty()
-            && (max_recompute == 0
-                || !self.vectors.has_compact()
-                || (!self.facets.restricts(filter) && base.partitioned_for(self, options)))
+    pub(crate) fn can_probe(&self, max_recompute: usize) -> bool {
+        self.scoped_rows.is_empty() && (max_recompute == 0 || !self.vectors.has_compact())
     }
 
     #[cfg(feature = "engine")]
@@ -985,8 +993,7 @@ impl RetrievalIndex {
     pub(crate) fn candidates_with_recompute(
         &self,
         queries: &[Query<'_>],
-        options: scann::RecallOptions,
-        base: &ScannBase,
+        options: RecallOptions,
         filter: &MemoryFilter,
         recompute_opts: RecomputeOptions,
         mut recompute: impl FnMut(&[&str], RecomputeBatch) -> Result<HashMap<String, Arc<Vec<f32>>>>,
@@ -1015,7 +1022,7 @@ impl RetrievalIndex {
             },
             || {
                 let now = Instant::now();
-                let batch = self.vector_hits(&vectors, options, base, filter, plan)?;
+                let batch = self.vector_hits(&vectors, filter, plan)?;
                 Ok::<_, Error>((batch, now.elapsed()))
             },
         );
@@ -1078,8 +1085,6 @@ impl RetrievalIndex {
     fn vector_hits(
         &self,
         queries: &[&[f32]],
-        opts: scann::RecallOptions,
-        base: &ScannBase,
         filter: &MemoryFilter,
         plan: refine::Refinement,
     ) -> Result<refine::ScoredBatch<'_>> {
@@ -1088,88 +1093,23 @@ impl RetrievalIndex {
             return Ok(ScoredBatch::default());
         }
         let restricted = self.facets.restricts(filter) || !self.scoped_rows.is_empty();
-        let scan = |queries: &[&[f32]]| -> Result<_> {
-            let pages = restricted.then(|| {
-                let mut pages = self.facets.vector_pages(self, filter);
-                for &(_, row) in &self.scoped_rows {
-                    let bit = row - 1;
-                    if let Some(mask) = pages.get_mut(&(bit / 128)) {
-                        *mask &= !(1 << (bit % 128));
-                        if *mask == 0 {
-                            pages.remove(&(bit / 128));
-                        }
+        let pages = restricted.then(|| {
+            let mut pages = self.facets.vector_pages(self, filter);
+            for &(_, row) in &self.scoped_rows {
+                let bit = row - 1;
+                if let Some(mask) = pages.get_mut(&(bit / 128)) {
+                    *mask &= !(1 << (bit % 128));
+                    if *mask == 0 {
+                        pages.remove(&(bit / 128));
                     }
                 }
-                pages
-            });
-            self.vectors.verify_selected(pages.as_ref())?;
-            Ok(self
-                .vectors
-                .score_for_refinement(queries, true, pages.as_ref(), plan, |g| self.vector_name(g)))
-        };
-        if !base.partitioned_for(self, opts) {
-            return scan(queries);
-        }
-        let opts = scann::RecallOptions {
-            vector_limit: plan.limit,
-            ..opts
-        };
-        if !restricted {
-            return Ok(ScoredBatch {
-                hits: base.search_batch(self, queries, opts)?,
-                ..Default::default()
-            });
-        }
-        let live = self.vector_ids.len();
-        let matches = self
-            .facets
-            .matching_vectors(self, filter)
-            .saturating_sub(self.scoped_rows.len());
-        if matches == 0 || matches < live.div_ceil(4) {
-            return scan(queries);
-        }
-        let target = opts.vector_limit.min(matches);
-        let oversampled = target.saturating_mul(live).div_ceil(matches).min(live);
-        let mut hits = base.search_batch(
-            self,
-            queries,
-            scann::RecallOptions {
-                vector_limit: oversampled,
-                ..opts
-            },
-        )?;
-        let mut underfilled = Vec::new();
-        for (i, lane) in hits.iter_mut().enumerate() {
-            lane.retain(|h| {
-                self.document(&h.id).is_some_and(|doc| {
-                    self.facets.contains(doc.number, filter)
-                        && self
-                            .scoped_rows
-                            .binary_search_by_key(&doc.number, |r| r.0)
-                            .is_err()
-                })
-            });
-            lane.truncate(target);
-            if lane.len() < target {
-                underfilled.push(i);
             }
-        }
-        // Only queries whose probed partitions missed the tenant need a bitmap scan.
-        let mut pools = Vec::new();
-        if !underfilled.is_empty() {
-            let missing: Vec<_> = underfilled.iter().map(|&i| queries[i]).collect();
-            let rescanned = scan(&missing)?;
-            if !rescanned.pools.is_empty() {
-                pools.resize_with(hits.len(), Vec::new);
-                for (&i, pool) in underfilled.iter().zip(rescanned.pools) {
-                    pools[i] = pool;
-                }
-            }
-            for (i, full) in underfilled.into_iter().zip(rescanned.hits) {
-                hits[i] = full;
-            }
-        }
-        Ok(ScoredBatch { hits, pools })
+            pages
+        });
+        self.vectors.verify_selected(pages.as_ref())?;
+        Ok(self
+            .vectors
+            .score_for_refinement(queries, true, pages.as_ref(), plan, |g| self.vector_name(g)))
     }
 
     fn tree(&self, layout: &TreeLayout, filter: &MemoryFilter) -> Arc<Tree> {

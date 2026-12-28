@@ -2,7 +2,6 @@
 export function mlxEnvironment(modelDir: string): {
   MEMORYH_MODEL_DIR: string
   MEMORYH_MLX_LIB: string
-  MEMORYH_SCANN_LIB: string
 }
 /** Check for installed files without loading the native addon or any models. */
 export function isMlxReady(modelDir: string): boolean

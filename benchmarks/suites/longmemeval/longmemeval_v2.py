@@ -109,7 +109,7 @@ class MemoryH(Memory):
         bench = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(bench)
         models = ROOT / "target/memoryh-models"
-        binary, model, library, runtime = bench.prepare(
+        binary, model, runtime = bench.prepare(
             models, example="longmemeval_v2"
         )
         address = self.stack.enter_context(
@@ -126,7 +126,6 @@ class MemoryH(Memory):
             ],
             env={
                 **os.environ,
-                "MEMORYH_SCANN_LIB": str(library),
                 "MEMORYH_SPLITTER_ADDR": address,
             },
             stdin=subprocess.PIPE,

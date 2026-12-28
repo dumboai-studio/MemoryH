@@ -7,7 +7,6 @@ const { join, resolve } = require('node:path')
 
 const supported = process.platform === 'darwin' && process.arch === 'arm64'
 const runtime = join(__dirname, 'native/darwin-arm64')
-const scann = join(runtime, 'lib/libscann_core.dylib')
 const adapter = 'mlx-native/libmemoryh-mlx-ffi.dylib'
 
 function mlxEnvironment(modelDir) {
@@ -17,12 +16,11 @@ function mlxEnvironment(modelDir) {
   return {
     MEMORYH_MODEL_DIR: models,
     MEMORYH_MLX_LIB: join(models, adapter),
-    MEMORYH_SCANN_LIB: scann,
   }
 }
 
 function isMlxReady(modelDir) {
-  if (!supported || !existsSync(scann)) return false
+  if (!supported) return false
   const { MEMORYH_MODEL_DIR: models } = mlxEnvironment(modelDir)
   return [adapter, 'mlx-native/libmlx.dylib', 'mlx-native/mlx.metallib']
     .every(file => existsSync(join(models, file))) &&

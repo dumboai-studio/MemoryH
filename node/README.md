@@ -6,7 +6,7 @@ Use MemoryH in a Node.js process through Node-API. The addon runs storage, infer
 
 Use Node.js 20 or later and run `npm install @dumbo-ai/memoryh`. To try an unpublished build, download the `memoryh` artifact from the [Node.js SDK workflow](https://github.com/dumboai-studio/MemoryH/actions/workflows/node.yml), unzip it and install the tarball with `npm install ./dumbo-ai-memoryh-0.1.1.tgz` (adjust the filename for the version).
 
-One archive contains Node-API modules for macOS and Linux (glibc, built on Ubuntu 22.04), each on ARM64 and x64. Installation needs no compiler, install scripts or extra binary downloads. The Apple Silicon build also includes the MemoryH MLX adapter and the ScaNN shared library with MemoryH's search bridge. Other targets continue to use separately configured model and retrieval libraries.
+One archive contains Node-API modules for macOS and Linux (glibc, built on Ubuntu 22.04), each on ARM64 and x64. Installation needs no compiler, install scripts or extra binary downloads. The Apple Silicon build also includes the MemoryH MLX adapter. Other targets continue to use separately configured model libraries.
 
 ## Use
 
@@ -35,7 +35,7 @@ const db = await MemoryH.open('./data', {
 })
 ```
 
-Omitting `config` in engine mode uses the Rust SDK's configuration lookup, including `MEMORYH_CONFIG` and `~/.memoryh/models.toml`. Invalid model configuration rejects the open. Set `MEMORYH_MODEL_DIR` for a custom model directory, `MEMORYH_SCANN_LIB` for a ScaNN library outside the default build tree and `ONNX_RUNTIME_LIB` for ONNX roles. For local retrieval without a generation service set `MEMORYH_QUERY_PLANNING=0` and `MEMORYH_DERIVED_VIEWS=0` before startup. Set `MEMORYH_TEST_NODE_CONFIG` to a prepared config path to include the model-backed integration test.
+Omitting `config` in engine mode uses the Rust SDK's configuration lookup, including `MEMORYH_CONFIG` and `~/.memoryh/models.toml`. Invalid model configuration rejects the open. Set `MEMORYH_MODEL_DIR` for a custom model directory and `ONNX_RUNTIME_LIB` for ONNX roles. For local retrieval without a generation service set `MEMORYH_QUERY_PLANNING=0` and `MEMORYH_DERIVED_VIEWS=0` before startup. Set `MEMORYH_TEST_NODE_CONFIG` to a prepared config path to include the model-backed integration test.
 
 ## Apple Silicon setup
 
@@ -87,7 +87,7 @@ npm --prefix node test
 (cd node && npm pack)
 ```
 
-A clean local build contains only the host module. To include the Apple Silicon runtime, run `npm --prefix node run build:runtime` on an Apple Silicon Mac with Xcode command line tools, Git and uv before packing. Use the workflow archive for distribution.
+A clean local build contains only the host module. To include the Apple Silicon runtime, run `npm --prefix node run build:runtime` on an Apple Silicon Mac with Xcode command line tools before packing. Use the workflow archive for distribution.
 
 ## Release
 

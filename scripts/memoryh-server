@@ -16,7 +16,6 @@ case "$(uname -s)" in
 esac
 export MEMORYH_MODEL_DIR="$models"
 export ONNX_RUNTIME_LIB="${ONNX_RUNTIME_LIB:-$base/lib/libonnxruntime.$ext}"
-export MEMORYH_SCANN_LIB="${MEMORYH_SCANN_LIB:-$base/lib/libscann_core.$ext}"
 export MEMORYH_ENCODER_DIR="${MEMORYH_ENCODER_DIR:-$models/qwen}"
 export MEMORYH_RERANKER_DIR="${MEMORYH_RERANKER_DIR:-$models/reranker}"
 # A standalone install has no text-generation service listening on port 8080.

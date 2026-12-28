@@ -1,5 +1,3 @@
-#[cfg(feature = "engine")]
-use super::scann::ScannVectors;
 use super::*;
 
 thread_local! {
@@ -878,7 +876,7 @@ mod candidate_tests {
             }),
         );
         let filter = MemoryFilter::default();
-        let limits = scann::RecallOptions::default();
+        let limits = RecallOptions::default();
         let recall = |text| {
             index.candidates_at_limits(
                 &[Query {
@@ -886,7 +884,6 @@ mod candidate_tests {
                     embedding: Some(&[1., 0.]),
                 }],
                 limits,
-                &ScannBase::default(),
                 &filter,
             )
         };
@@ -929,14 +926,10 @@ mod candidate_tests {
         index.insert("v", "v", "honey", Some(vec![1., 0.]));
         index.insert("k", "k", "oatmeal", None);
         index.insert("s", "s", "bread", None);
-        let library = ScannLibrary::load(
-            &ScannLibrary::default_path(),
-            scann::RecallOptions {
-                vector_limit: 1,
-                keyword_limit: 1,
-                ..Default::default()
-            },
-        )?;
+        let limits = RecallOptions {
+            vector_limit: 1,
+            keyword_limit: 1,
+        };
         let mut checks = HashMap::new();
         let pool = index.candidates_matching(
             &[
@@ -953,8 +946,7 @@ mod candidate_tests {
                     embedding: Some(&[0., 1.]),
                 },
             ],
-            &library,
-            &ScannBase::default(),
+            limits,
             &MemoryFilter::default(),
             |id| {
                 *checks.entry(id.to_owned()).or_insert(0) += 1;
@@ -1026,14 +1018,10 @@ mod candidate_tests {
         let index = &store.index.retrieval;
         assert_eq!(index.changes.len(), 32);
         let view = index.for_query(&Default::default(), None);
-        let lib = ScannLibrary::load(
-            &ScannLibrary::default_path(),
-            scann::RecallOptions {
-                vector_limit: 2,
-                ..Default::default()
-            },
-        )?;
-        let base = ScannBase::build(&lib, index)?;
+        let options = RecallOptions {
+            vector_limit: 2,
+            ..Default::default()
+        };
         let run = |text, max_recompute| -> Result<_> {
             let mut requested = Vec::new();
             let pool = view.candidates_with_recompute(
@@ -1047,8 +1035,7 @@ mod candidate_tests {
                         embedding: Some(&[1., 0.]),
                     },
                 ],
-                lib.options,
-                &base,
+                options,
                 &MemoryFilter::default(),
                 RecomputeOptions {
                     max_recompute,
@@ -1179,257 +1166,12 @@ mod candidate_tests {
     }
 
     #[test]
-    #[ignore = "requires the native ScaNN shared library"]
-    fn partitioned_scoped_vectors_are_scored_before_truncation() -> Result<()> {
-        let lib = ScannLibrary::load(
-            &ScannLibrary::default_path(),
-            scann::RecallOptions {
-                vector_limit: 1,
-                exact_threshold: 16,
-                partitions_to_search: Some(128),
-                ..Default::default()
-            },
-        )?;
-        for (old, winner) in [(-1., "D:2"), (1., "rival000")] {
-            let mut index = RetrievalIndex::default();
-            index.insert("D:1", "D:1", "I met Barbara", None);
-            index.set_facets(
-                "D:1",
-                "D:1",
-                "",
-                Some(&crate::MemoryMeta {
-                    tags: vec!["preference".into()],
-                    ..Default::default()
-                }),
-            );
-            index.insert("D:2", "D:2", "no overlap", Some(vec![old, 0.]));
-            for i in 0..128 {
-                let id = format!("rival{i:03}");
-                let angle = 0.3 + i as f32 * 0.01;
-                index.insert(&id, &id, "note", Some(vec![angle.cos(), angle.sin()]));
-            }
-            let base = ScannBase::build(&lib, &index)?;
-            assert!(base.partitioned_for(&index, lib.options));
-            let mut index = Arc::new(index);
-            RetrievalIndex::exclude_tag(&mut index, "preference");
-            let view = index.for_query(&crate::engine::QueryContext::default(), None);
-            let pool = view.candidates_with_recompute(
-                &[Query {
-                    text: "unrelated",
-                    embedding: Some(&[1., 0.]),
-                }],
-                lib.options,
-                &base,
-                &MemoryFilter::default(),
-                RecomputeOptions {
-                    max_recompute: 0,
-                    ..Default::default()
-                },
-                |ids, batch| {
-                    assert!(matches!(batch, RecomputeBatch::VisibleContext { total: 1 }));
-                    assert_eq!(ids, ["D:2"]);
-                    Ok(HashMap::from([("D:2".into(), Arc::new(vec![-old, 0.]))]))
-                },
-            )?;
-            assert_eq!((pool.recomputed_vectors, pool.scoped_vectors), (0, 1));
-            assert_eq!(pool.lanes[0].vector[0].id, winner);
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires the native ScaNN shared library"]
-    fn partitioned_context_refinement_refills_a_demoted_top_hit() -> Result<()> {
-        use crate::{Memory, Mutation, Options, Store, VectorStorage};
-        let dir = tempfile::tempdir()?;
-        let mut store = Store::open(
-            dir.path(),
-            Options::default().with_vector_storage(VectorStorage::CompactSq8),
-        )?;
-        let put = |id: &str, body: &str| {
-            Mutation::Put(Memory {
-                id: id.into(),
-                key: id.into(),
-                body: body.into(),
-                ..Default::default()
-            })
-        };
-        store.apply_with_embeddings(
-            &[
-                put("D:1", "Barbara"),
-                put("D:2", "bread"),
-                put("rival", "music"),
-            ],
-            &[None, Some(&[1., 0.]), Some(&[0.8, 0.6])],
-        )?;
-        let ops: Vec<_> = (0..19998).map(|i| put(&format!("v{i}"), "note")).collect();
-        let rows: Vec<_> = (0..ops.len())
-            .map(|i| {
-                let angle = 1.0 + 4.0 * i as f32 / ops.len() as f32;
-                [angle.cos(), angle.sin()]
-            })
-            .collect();
-        store.apply_with_embeddings(
-            &ops,
-            &rows.iter().map(|v| Some(v.as_slice())).collect::<Vec<_>>(),
-        )?;
-        store.apply(&[Mutation::Retract {
-            key: "D:1".into(),
-            expected_id: "D:1".into(),
-        }])?;
-        let index = &store.index.retrieval;
-        let lib = ScannLibrary::load(
-            &ScannLibrary::default_path(),
-            scann::RecallOptions {
-                vector_limit: 1,
-                partitions_to_search: Some(1000),
-                ..Default::default()
-            },
-        )?;
-        let base = ScannBase::build(&lib, index)?;
-        assert!(base.partitioned_for(index, lib.options));
-        let query = Query {
-            text: "",
-            embedding: Some(&[1., 0.]),
-        };
-        let hits = index
-            .for_query(&Default::default(), None)
-            .candidates_with_recompute(
-                &[query],
-                lib.options,
-                &base,
-                &MemoryFilter::default(),
-                RecomputeOptions {
-                    max_recompute: 1,
-                    ..Default::default()
-                },
-                |ids, batch| {
-                    assert!(matches!(batch, RecomputeBatch::VisibleContext { total: 1 }));
-                    assert_eq!(ids, ["D:2"]);
-                    Ok(HashMap::from([("D:2".into(), Arc::new(vec![-1., 0.]))]))
-                },
-            )?;
-        assert_eq!((hits.recomputed_vectors, hits.scoped_vectors), (0, 1));
-        assert_eq!(hits.lanes[0].vector[0].id, "rival");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "hot exact-search comparison with the native ScaNN library"]
-    fn dense_blocks_match_native_exact_search_at_three_sizes() {
-        let lib = ScannLibrary::load(&ScannLibrary::default_path(), Default::default()).unwrap();
-        let mut seed = 42_u64;
-        let mut vector = || {
-            normalize((0..1024).map(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                ((seed >> 32) as i32) as f32 / i32::MAX as f32
-            }))
-            .unwrap()
-        };
-        let queries: Vec<_> = (0..16).map(|_| vector()).collect();
-        let mut index = RetrievalIndex::default();
-        for n in 1..=19_999 {
-            let id = format!("v{n}");
-            index.insert(&id, &id, "", Some(vector()));
-            if ![419, 5000, 19_999].contains(&n) {
-                continue;
-            }
-            let native = ScannVectors::build(
-                &lib,
-                index
-                    .vector_entries(&Default::default())
-                    .map(|(id, v)| (index.document(id).unwrap().number, v)),
-                1024,
-            )
-            .unwrap()
-            .unwrap();
-            let mut block_times = Vec::new();
-            let mut native_times = Vec::new();
-            for i in 0..80 {
-                let query = &queries[i % queries.len()];
-                let time = std::time::Instant::now();
-                let hits = index
-                    .vectors
-                    .scores_batch(&[query], 128, true, |g| index.vector_name(g))
-                    .remove(0);
-                let block = time.elapsed();
-                let time = std::time::Instant::now();
-                let ids = native.search(query, 128).unwrap();
-                let native_elapsed = time.elapsed();
-                for (id, score) in &ids {
-                    let row = index
-                        .vector(index.document(&index.names[id]).unwrap())
-                        .unwrap();
-                    assert!((score - f64::from(dot(&row, query))).abs() < 1e-5);
-                }
-                // FP32 implementations may exchange numerically tied neighbors.
-                let cutoff = hits.last().unwrap().score;
-                let names: HashSet<_> = ids.iter().map(|(id, _)| &index.names[id]).collect();
-                assert_eq!(hits.len(), 128);
-                assert_eq!(names.len(), 128);
-                assert!(
-                    hits.iter()
-                        .all(|h| names.contains(h.id.as_str()) || h.score - cutoff < 1e-6)
-                );
-                if i >= queries.len() {
-                    block_times.push(block);
-                    native_times.push(native_elapsed);
-                }
-            }
-            block_times.sort();
-            native_times.sort();
-            eprintln!(
-                "{n} rows, 64 hot calls: block P50 {:?} P95 {:?}, native P50 {:?} P95 {:?}",
-                block_times[31], block_times[60], native_times[31], native_times[60]
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "requires the native ScaNN shared library"]
-    fn default_recall_partitions_at_twenty_thousand_active_vectors() {
-        let lib = ScannLibrary::load(&ScannLibrary::default_path(), Default::default()).unwrap();
-        let mut index = RetrievalIndex::default();
-        for i in 0..19_999 {
-            let angle = std::f32::consts::TAU * i as f32 / 20_000.0;
-            let id = i.to_string();
-            index.insert(&id, &id, "", Some(vec![angle.cos(), angle.sin()]));
-        }
-        // Request every row to observe the scope of the default probe, independently of Top K.
-        let probed_count = |index: &RetrievalIndex| {
-            ScannVectors::build(
-                &lib,
-                index
-                    .vector_entries(&Default::default())
-                    .map(|(id, v)| (index.document(id).unwrap().number, v)),
-                2,
-            )
-            .unwrap()
-            .unwrap()
-            .search(&[1., 0.], 20_000)
-            .unwrap()
-            .len()
-        };
-        assert_eq!(probed_count(&index), 19_999);
-        index.insert("last", "last", "", Some(vec![1., 0.]));
-        assert!((1..20_000).contains(&probed_count(&index)));
-    }
-
-    #[test]
-    #[ignore = "requires the native ScaNN shared library"]
-    fn configurable_recall_exceeds_nine_and_exact_and_all_probes_match() {
-        for (count, exact_threshold, probes, limit) in [(64, 64, None, 32), (65, 64, Some(100), 37)]
-        {
-            let lib = ScannLibrary::load(
-                &ScannLibrary::default_path(),
-                scann::RecallOptions {
-                    vector_limit: limit,
-                    keyword_limit: 1,
-                    exact_threshold,
-                    partitions_to_search: probes,
-                },
-            )
-            .unwrap();
+    fn configurable_recall_exceeds_nine_and_returns_exact_neighbors() {
+        for (count, limit) in [(64, 32), (65, 37)] {
+            let opts = RecallOptions {
+                vector_limit: limit,
+                keyword_limit: 1,
+            };
             let mut index = RetrievalIndex::default();
             for n in 0..count {
                 let angle = n as f32 * 0.02;
@@ -1440,8 +1182,7 @@ mod candidate_tests {
                 text: "",
                 embedding: Some(&[1., 0.]),
             };
-            let base = ScannBase::build(&lib, &index).unwrap();
-            let ids = index.candidates(&[query], &lib, &base).unwrap().ids;
+            let ids = index.candidates(&[query], opts).unwrap().ids;
             assert_eq!(
                 ids,
                 (0..limit).map(|n| format!("v{n:02}")).collect::<Vec<_>>()
@@ -1450,25 +1191,17 @@ mod candidate_tests {
     }
 
     #[test]
-    #[ignore = "requires the native ScaNN shared library"]
-    fn scann_rebuilds_after_corrections_without_changing_old_snapshots() {
-        let lib = ScannLibrary::load(
-            &ScannLibrary::default_path(),
-            scann::RecallOptions {
-                vector_limit: 1,
-                keyword_limit: 1,
-                exact_threshold: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    fn recall_reflects_corrections_without_changing_old_snapshots() {
+        let opts = RecallOptions {
+            vector_limit: 1,
+            keyword_limit: 1,
+        };
         let mut index = RetrievalIndex::default();
         for n in 0..28 {
             let angle = n as f32 * 0.2;
             let id = format!("id{n:02}");
             index.insert(&id, &id, "memory", Some(vec![angle.cos(), angle.sin()]));
         }
-        let base = ScannBase::build(&lib, &index).unwrap();
         let nearest = |index: &RetrievalIndex| {
             index
                 .candidates(
@@ -1476,8 +1209,7 @@ mod candidate_tests {
                         text: "",
                         embedding: Some(&[1., 0.]),
                     }],
-                    &lib,
-                    &base,
+                    opts,
                 )
                 .unwrap()
                 .ids
@@ -1491,27 +1223,19 @@ mod candidate_tests {
     }
 
     #[test]
-    #[ignore = "requires the native ScaNN shared library"]
     fn union_retains_single_channel_hits_and_deduplicates_across_clauses() {
-        let lib = ScannLibrary::load(
-            &ScannLibrary::default_path(),
-            scann::RecallOptions {
-                vector_limit: 1,
-                keyword_limit: 1,
-                exact_threshold: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let opts = RecallOptions {
+            vector_limit: 1,
+            keyword_limit: 1,
+        };
         let mut index = RetrievalIndex::default();
         index.insert("lex", "k1", "预订编号 NJ042", Some(vec![0., 1.]));
         index.insert("vec", "k2", "其他内容", Some(vec![1., 0.]));
-        let base = ScannBase::build(&lib, &index).unwrap();
         let query = || Query {
             text: "ＮＪ０４２",
             embedding: Some(&[1., 0.]),
         };
-        let pool = index.candidates(&[query(), query()], &lib, &base).unwrap();
+        let pool = index.candidates(&[query(), query()], opts).unwrap();
         assert_eq!(pool.ids, ["lex", "vec"]);
         assert_eq!(pool.lanes.len(), 2);
         for lane in pool.lanes {
@@ -1522,12 +1246,9 @@ mod candidate_tests {
         }
         let old = index.clone();
         index.remove("vec");
+        assert_eq!(index.candidates(&[query()], opts).unwrap().ids, ["lex"]);
         assert_eq!(
-            index.candidates(&[query()], &lib, &base).unwrap().ids,
-            ["lex"]
-        );
-        assert_eq!(
-            old.candidates(&[query()], &lib, &base).unwrap().ids,
+            old.candidates(&[query()], opts).unwrap().ids,
             ["lex", "vec"]
         );
     }
