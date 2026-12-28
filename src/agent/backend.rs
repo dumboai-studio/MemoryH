@@ -25,6 +25,25 @@ pub(super) enum Backend {
     Engine(Box<crate::engine::MemoryEngine>),
 }
 
+#[cfg(feature = "engine")]
+pub(super) fn query_context(
+    args: &Map<String, Value>,
+    filter: MemoryFilter,
+) -> Result<crate::engine::QueryContext, ServiceError> {
+    let question_date = opt_str(args, "question_date")?
+        .map(|date| {
+            crate::engine::parse_question_date(&date)
+                .ok_or_else(|| format!("invalid question_date {date:?}, expected YYYY-MM-DD"))
+        })
+        .transpose()?;
+    Ok(crate::engine::QueryContext {
+        filter,
+        as_of_ms: opt_i64(args, "as_of_ms")?,
+        question_date,
+        ..Default::default()
+    })
+}
+
 impl Backend {
     pub(super) fn from_store(store: Store) -> Self {
         Self::Store {
@@ -191,20 +210,8 @@ impl Backend {
             }
             #[cfg(feature = "engine")]
             Self::Engine(e) => {
-                let question_date = opt_str(args, "question_date")?;
-                let as_of_ms = opt_i64(args, "as_of_ms")?;
+                let context = query_context(args, filter.clone())?;
                 let hybrid = opt_bool(args, "hybrid")?.unwrap_or(false);
-                let mut context = crate::engine::QueryContext {
-                    filter: filter.clone(),
-                    as_of_ms,
-                    ..Default::default()
-                };
-                if let Some(raw_date) = question_date.as_deref() {
-                    let parsed = crate::engine::parse_question_date(raw_date).ok_or_else(|| {
-                        format!("invalid question_date {raw_date:?}, expected YYYY-MM-DD")
-                    })?;
-                    context.question_date = Some(parsed);
-                }
                 let mode = if hybrid {
                     crate::engine::EvidenceMode::Hybrid
                 } else {

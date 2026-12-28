@@ -27,6 +27,7 @@ struct OpenOptions {
     mode: Option<String>,
     config: Option<PathBuf>,
     threads: Option<usize>,
+    graph: Option<bool>,
     namespace: Option<String>,
     vector_storage: Option<VectorStorage>,
     cache_bytes: Option<usize>,
@@ -70,6 +71,9 @@ impl Task for Open {
                 if o.config.is_some() || o.threads.is_some() {
                     return Err(invalid("config and threads require engine mode"));
                 }
+                if o.graph == Some(true) {
+                    return Err(invalid("Graph Beta requires engine mode"));
+                }
                 MemoryService::from_store(Store::open(&self.path, options).map_err(failure)?)
             }
             "engine" => {
@@ -77,8 +81,11 @@ impl Task for Open {
                 if threads == 0 {
                     return Err(invalid("threads must be positive"));
                 }
-                let models =
+                let mut models =
                     EngineModels::from_config(o.config.as_deref(), threads).map_err(failure)?;
+                if let Some(enabled) = o.graph {
+                    models = models.with_graph(enabled);
+                }
                 let engine = MemoryEngine::open(&self.path, options, models).map_err(failure)?;
                 MemoryService::from_engine(engine).map_err(failure)?
             }
@@ -105,6 +112,8 @@ struct Page {
 enum Command {
     Execute(Operation, Map<String, Value>),
     List(Page),
+    Graph(Map<String, Value>),
+    Related(Map<String, Value>),
     Close,
 }
 
@@ -120,11 +129,18 @@ impl Handle {
         let command = if name == "list" {
             Command::List(serde_json::from_value(args).map_err(invalid)?)
         } else {
-            let op = Operation::from_name(&name).ok_or_else(|| invalid("unknown operation"))?;
             let Value::Object(args) = args else {
                 return Err(invalid("expected an argument object"));
             };
-            Command::Execute(op, args)
+            match name.as_str() {
+                "graph" => Command::Graph(args),
+                "related" => Command::Related(args),
+                _ => {
+                    let op =
+                        Operation::from_name(&name).ok_or_else(|| invalid("unknown operation"))?;
+                    Command::Execute(op, args)
+                }
+            }
         };
         Ok(AsyncTask::new(Work {
             memory: self.memory.clone(),
@@ -158,6 +174,8 @@ impl<'env> ScopedTask<'env> for Work {
             .ok_or_else(|| failure("MemoryH is closed"))?;
         match &self.command {
             Command::Execute(op, args) => memory.execute(*op, args),
+            Command::Graph(args) => memory.graph(args),
+            Command::Related(args) => memory.related(args),
             Command::List(page) => memory.list_memories(
                 page.namespace.clone(),
                 page.after.as_deref().unwrap_or(""),

@@ -1114,6 +1114,24 @@ fn mixed_source_cards() -> Result<(tempfile::TempDir, Store, Snapshot)> {
 }
 
 #[test]
+fn graph_reverse_index_is_optional_and_tracks_removal_of_each_source() -> Result<()> {
+    let (_dir, _store, side) = mixed_source_cards()?;
+    assert!(side.by_source.is_none());
+    let mut enabled = Snapshot {
+        by_source: Some(Default::default()),
+        ..Default::default()
+    };
+    let card = &side.entries["plan-00"];
+    enabled.index_facets(card, true);
+    for source in ["private", "visible"] {
+        assert!(enabled.by_source.as_ref().unwrap()[source].contains("plan-00"));
+    }
+    enabled.index_facets(card, false);
+    assert!(enabled.by_source.unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
 fn one_excluded_source_masks_a_card_before_both_lanes_follow_up_and_calendar() -> Result<()> {
     let (_dir, store, mut side) = mixed_source_cards()?;
     let lib = ScannLibrary::load(

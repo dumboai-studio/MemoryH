@@ -277,6 +277,7 @@ impl State {
         marker: &str,
         dimension: usize,
         tokenizer: Option<&crate::engine::yuanbao::CardTokenizer>,
+        graph: bool,
     ) -> Result<Self> {
         let side = dir.join(".memoryh-views-v2");
         let mut db = Store::open(&side, Options::default())?;
@@ -353,6 +354,7 @@ impl State {
             .collect();
         let mut snapshot = Snapshot {
             tokenizer: tokenizer.cloned(),
+            by_source: graph.then(Default::default),
             through_revision: cursor.revision(),
             index: db.index.retrieval.clone(),
             ..Default::default()
@@ -929,6 +931,7 @@ impl Distiller {
                                 models.encoder.marker(),
                                 models.encoder.dimension(),
                                 models.card_tokenizer.as_ref(),
+                                models.graph,
                             )?;
                             *state.write().unwrap() = loaded.snapshot.clone();
                             loaded.snapshot.base =
@@ -997,6 +1000,11 @@ impl Drop for Distiller {
 mod tests {
     use super::*;
     use crate::Memory;
+
+    fn open_state(dir: &Path, source: &SharedStore) -> Result<State> {
+        State::open(dir, source, crate::engine::MODEL_MARKER, 1024, None, false)
+    }
+
     #[test]
     fn packed_extraction_only_requests_new_core_versions_and_routes_them_to_their_window() {
         let row = |key: &str, revision| Record {
@@ -1066,9 +1074,7 @@ mod tests {
         };
         source.apply(&[put(0, &["public", "preference"]), put(1, &["public"])])?;
         source.apply(&[put(2, &["public"])])?;
-        let open_side = |source: &SharedStore| {
-            State::open(dir.path(), source, crate::engine::MODEL_MARKER, 1024, None)
-        };
+        let open_side = |source: &SharedStore| open_state(dir.path(), source);
         let replace = |state: &mut State, source: &SharedStore, first| -> Result<()> {
             let end = source.journal_end()?;
             let meta = DistilledMeta {
@@ -1146,8 +1152,7 @@ mod tests {
             store
         };
         let source = raw(dir.path(), "I play the oboe.");
-        let mut state =
-            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None).unwrap();
+        let mut state = open_state(dir.path(), &source).unwrap();
         let end = source.journal_end().unwrap();
         let target = upsert(
             &mut state.db,
@@ -1192,8 +1197,7 @@ mod tests {
             )
             .unwrap();
         drop(state);
-        let reopened =
-            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None).unwrap();
+        let reopened = open_state(dir.path(), &source).unwrap();
         let pass = reopened.resume.as_ref().unwrap();
         assert!(pass.covers(&Window::of("D1:0").0, 1));
         assert!(pass.covers(&Window::of("D1:20").0, 1));
@@ -1232,14 +1236,7 @@ mod tests {
             other.path().join(".memoryh-views-v2"),
         )
         .unwrap();
-        let restored = State::open(
-            other.path(),
-            &unrelated,
-            crate::engine::MODEL_MARKER,
-            1024,
-            None,
-        )
-        .unwrap();
+        let restored = open_state(other.path(), &unrelated).unwrap();
         assert!(restored.snapshot.entries.is_empty());
         assert!(restored.snapshot.atoms.is_empty());
         assert!(
@@ -1260,7 +1257,7 @@ mod tests {
             let mut frame = crate::storage::format::scoped_vector_frame(":2", legacy)?;
             store.append_batch(&mut frame, true)?;
             let source = store.into_shared();
-            let open = || State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None);
+            let open = || open_state(dir.path(), &source);
             let mut state = open()?;
             let progress = Pass {
                 cursor: source.journal_end()?,
@@ -1290,7 +1287,7 @@ mod tests {
     fn opening_upgrades_both_legacy_cursors_before_a_compaction() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = Store::open(dir.path(), Options::default())?.into_shared();
-        let open = || State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None);
+        let open = || open_state(dir.path(), &source);
         let mut state = open()?;
         let mut changes = Vec::new();
         for (i, key) in [PROGRESS, TARGET].into_iter().enumerate() {
@@ -1349,8 +1346,7 @@ mod tests {
             })])
             .unwrap();
         let end = source.journal_end().unwrap();
-        let mut state =
-            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None).unwrap();
+        let mut state = open_state(dir.path(), &source).unwrap();
         let old = upsert(
             &mut state.db,
             PROGRESS,
@@ -1361,8 +1357,7 @@ mod tests {
         .unwrap();
         state.db.apply_derived(&[old], None).unwrap();
         drop(state);
-        let state =
-            State::open(dir.path(), &source, crate::engine::MODEL_MARKER, 1024, None).unwrap();
+        let state = open_state(dir.path(), &source).unwrap();
         assert_eq!(state.cursor, RevisionCursor::default());
         assert_eq!(state.snapshot.through_revision, 0);
         assert!(state.resume.is_none());

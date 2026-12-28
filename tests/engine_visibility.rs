@@ -552,6 +552,7 @@ fn hybrid_checks_every_source_day_for_both_cutoffs() -> Result<()> {
         Some(adapter),
         Some(Arc::new(DistillRank)),
     )?
+    .with_graph(true)
     .with_derived_views(true)
     .with_llm_router(ModelRouter::new(planner))
     .with_max_hops(1)?;
@@ -582,6 +583,17 @@ fn hybrid_checks_every_source_day_for_both_cutoffs() -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    let both = store.graph(Some("topic:coffee"), "", 10, &QueryContext::default())?;
+    assert_eq!(both.edges.len(), 2);
+    assert!(
+        both.edges
+            .iter()
+            .all(|link| link.source_ids == ["D:1", "D:2"])
+    );
+    let mut restricted = QueryContext::default();
+    restricted.filter.tags.push("preference".into());
+    assert!(store.graph(None, "", 10, &restricted)?.edges.is_empty());
+    assert!(store.related("D:1", 10, &restricted)?.is_empty());
     let recall = |exclude_tag| {
         store.retrieve_with_tagged_context(
             "Which drink?",
@@ -630,7 +642,21 @@ fn hybrid_checks_every_source_day_for_both_cutoffs() -> Result<()> {
             "derived evidence must respect every source date"
         );
         assert_eq!(p.ranked_ids, ["D:1"]);
+        let page = store.graph(None, "", 10, &ctx)?;
+        assert!(page.edges.is_empty());
+        assert_eq!(page.nodes.len(), 1);
+        assert!(store.related("D:1", 10, &ctx)?.is_empty());
     }
+    store.apply(&[Mutation::Retract {
+        key: "D:2".into(),
+        expected_id: "D:2".into(),
+    }])?;
+    assert!(
+        store
+            .graph(Some("topic:coffee"), "", 10, &QueryContext::default())?
+            .nodes
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -2201,3 +2227,218 @@ fn mid_batch_temporary_or_duplicate_producer_cannot_mask_displaced_predecessor()
 
 #[path = "engine_visibility/source_changes.rs"]
 mod source_changes;
+
+#[test]
+fn graph_opt_in_does_not_change_retrieval_or_invoke_models() -> Result<()> {
+    let dir = tempdir()?;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let base = models(dir.path(), calls.clone())?;
+    let open = |graph| {
+        MemoryEngine::open(
+            dir.path(),
+            Options::default(),
+            base.clone().with_graph(graph),
+        )
+    };
+    let ctx = QueryContext::default();
+    let engine = open(false)?;
+    assert!(!engine.graph_enabled());
+    assert!(
+        engine
+            .graph(None, "", 10, &ctx)
+            .unwrap_err()
+            .to_string()
+            .contains("MEMORYH_GRAPH=1")
+    );
+    assert!(engine.related("a", 10, &ctx).is_err());
+    engine.apply(&[Mutation::Put(mem("a", "needle"))])?;
+    let expected = engine.retrieve("needle")?;
+    assert_eq!(expected[0].memory.id, "a");
+    drop(engine);
+
+    let engine = open(true)?;
+    calls.lock().unwrap().clear();
+    let page = engine.graph(None, "", 10, &ctx)?;
+    assert_eq!(page.nodes.len(), 1);
+    assert!(page.edges.is_empty());
+    assert!(engine.related("a", 10, &ctx)?.is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(engine.retrieve("needle")?, expected);
+    assert!(!dir.path().join(".memoryh-views-v2").exists());
+    Ok(())
+}
+
+#[test]
+fn graph_browses_existing_standalone_records_and_explains_links() -> Result<()> {
+    use memoryh::engine::GraphNode;
+    let dir = tempdir()?;
+    let base = models(dir.path(), Default::default())?.with_graph(true);
+    let ctx = QueryContext::default();
+    let store = MemoryEngine::open(dir.path(), Options::default(), base.clone())?;
+    assert!(store.graph_enabled());
+    let record = |id, body, namespace| {
+        Mutation::Put(mem(id, body).with_metadata(MemoryMeta {
+            standalone: true,
+            namespace,
+            ..Default::default()
+        }))
+    };
+    store.apply(&[
+        record("a", "Atlas checkout defect", None),
+        record("b", "composer defect", None),
+        record("c", "Atlas checkout fix", None),
+        record("private", "private issue", Some("other".into())),
+    ])?;
+    let page = store.graph(None, "", 2, &ctx)?;
+    assert_eq!(page.nodes.len(), 2);
+    assert_eq!(page.next_after.as_deref(), Some("memory:b"));
+    let last = store.graph(None, "memory:b", 2, &ctx)?;
+    assert!(matches!(&last.nodes[..], [GraphNode::Memory {memory_id, ..}] if memory_id == "c"));
+    assert!(last.next_after.is_none());
+    assert!(
+        store
+            .graph(Some("memory:private"), "", 2, &ctx)?
+            .nodes
+            .is_empty()
+    );
+    assert!(store.graph(None, "", 0, &ctx).is_err());
+    assert!(store.related("a", 101, &ctx).is_err());
+    drop(store);
+
+    // Enable derived views after ingestion. No application-side backfill or tagging.
+    let distill = CallbackAdapter::new(ResourceKind::RemoteApi, |r: StructuredRequest<'_>| {
+        let schema = r.schema.native();
+        let fields = schema["properties"].as_object().unwrap();
+        let mut reply = json!({});
+        for k in fields.keys() {
+            reply[k] = json!([]);
+        }
+        if fields.contains_key("memories") {
+            let windows: serde_json::Value = serde_json::from_str(r.input).unwrap();
+            for row in windows.as_array().unwrap() {
+                let line = &row["lines"][0];
+                let body = line[1].as_str().unwrap();
+                let topics = match body {
+                    "Atlas checkout defect" | "Atlas checkout fix" => {
+                        vec!["Safe Areas", "Checkout"]
+                    }
+                    "composer defect" => vec!["safe areas", "Composer"],
+                    "private issue" => vec!["safe areas", "Secret"],
+                    _ => continue,
+                };
+                reply["memories"].as_array_mut().unwrap().push(json!([
+                    [line[0]],
+                    "episodic",
+                    "tech",
+                    body,
+                    topics,
+                    null
+                ]));
+            }
+        }
+        Ok(reply)
+    });
+    let configured = base
+        .with_llm_router(ModelRouter::new(distill))
+        .with_derived_views(true);
+    let store = MemoryEngine::open(dir.path(), Options::default(), configured.clone())?;
+    let wait_for_graph = |store: &MemoryEngine| -> Result<()> {
+        let start = std::time::Instant::now();
+        while store.graph(None, "", 10, &ctx)?.distilled_through_revision < 1 {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    };
+    wait_for_graph(&store)?;
+    let page = store.graph(None, "", 10, &ctx)?;
+    assert_eq!(page.edges.len(), 4);
+    let atlas = store.graph(Some("entity:atlas"), "", 10, &ctx)?;
+    assert_eq!(atlas.edges.len(), 2);
+    assert_eq!(
+        store.graph(None, "", 1, &ctx)?.next_after.as_deref(),
+        Some("entity:atlas")
+    );
+    assert!(!serde_json::to_string(&page).unwrap().contains("secret"));
+    assert!(
+        store
+            .graph(Some("topic:secret"), "", 10, &ctx)?
+            .nodes
+            .is_empty()
+    );
+    let mut other = QueryContext::default();
+    other.filter.namespace = Some("other".into());
+    assert_eq!(
+        store
+            .graph(Some("topic:secret"), "", 10, &other)?
+            .edges
+            .len(),
+        1
+    );
+    assert!(store.related("private", 5, &ctx)?.is_empty());
+    let group = store.graph(Some("topic:safe areas"), "", 2, &ctx)?;
+    assert_eq!(group.edges.len(), 2);
+    let tail = store.graph(
+        Some("topic:safe areas"),
+        group.next_after.as_deref().unwrap(),
+        2,
+        &ctx,
+    )?;
+    assert_eq!(tail.edges[0].to, "memory:c");
+    let expanded = store.graph(Some("memory:a"), "", 1, &ctx)?;
+    assert_eq!(expanded.next_after.as_deref(), Some("entity:atlas"));
+    let related = store.related("a", 2, &ctx)?;
+    assert_eq!(related[0].id, "c");
+    assert_eq!(related[0].reasons.len(), 3);
+    assert_eq!(related[0].reasons[0].node_id, "entity:atlas");
+    assert_eq!(related[0].reasons[0].source_ids, ["a", "c"]);
+    assert_eq!(related[1].id, "b");
+    assert_eq!(related[1].reasons.len(), 1);
+    // The JSON surface used by Node.js must enforce the same scope on every endpoint.
+    let service = memoryh::agent::MemoryService::from_engine(store.clone())?
+        .with_namespace(Some("other".into()));
+    let query = |v: serde_json::Value| service.related(v.as_object().unwrap()).unwrap();
+    assert_eq!(query(json!({"memory_id":"a"})), json!([]));
+    assert_eq!(
+        query(json!({"memory_id":"a", "namespace":null, "limit":2})),
+        json!(related)
+    );
+    let page = service
+        .graph(json!({"node_id":"topic:safe areas"}).as_object().unwrap())
+        .unwrap();
+    assert_eq!(page["edges"][0]["source_ids"], json!(["private"]));
+    assert_eq!(page["edges"].as_array().unwrap().len(), 1);
+    drop(service);
+    drop(store);
+
+    let store = MemoryEngine::open(dir.path(), Options::default(), configured)?;
+    wait_for_graph(&store)?;
+    assert_eq!(store.related("a", 1, &ctx)?[0].id, "c");
+    let mut replacement = mem("new", "unrelated");
+    replacement.key = "c".into();
+    store.apply(&[
+        Mutation::Replace {
+            expected_id: "c".into(),
+            memory: replacement,
+        },
+        Mutation::Retract {
+            key: "b".into(),
+            expected_id: "b".into(),
+        },
+    ])?;
+    assert!(store.related("a", 10, &ctx)?.is_empty());
+    assert!(
+        store
+            .graph(Some("topic:composer"), "", 10, &ctx)?
+            .nodes
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .graph(Some("topic:safe areas"), "", 10, &ctx)?
+            .edges
+            .len(),
+        1
+    );
+    Ok(())
+}

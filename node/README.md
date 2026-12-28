@@ -65,17 +65,48 @@ const db = await MemoryH.open('./data', { mode: 'engine', config: './models.toml
 
 ## API
 
-Methods accept the same argument objects and return the same structured results as the corresponding MCP operations. See [index.d.ts](index.d.ts) for types.
+Methods accept argument objects. Operations shared with MCP return the same structured results. See [index.d.ts](index.d.ts) for types.
 
 | Method | Purpose |
 | --- | --- |
 | `remember`, `recall` | Save a durable fact and retrieve a bounded context with preferences and optional project history |
 | `search`, `listMemories` | Rank full records or browse active keys using `after` and `next_after` |
+| `graph`, `related` | [Graph Beta](#graph-beta) for read-only browsing of topics, entities and original versions in engine mode |
 | `get`, `audit` | Read by key, revision or ID, inspect version history or call `audit()` for store information |
 | `put`, `replace`, `retract` | Create with an optional caller-provided ID, update or retract using `expected_id` |
 | `compact` | Run storage maintenance |
 
 Use a unique `request_id` for each save and reuse it only for identical retries. Check `active` on replay. Namespaces filter retrieval and listing. Keys and IDs are unique across the directory. Include the tenant or goal in keys and authorize direct reads and edits in the host application.
+
+## Graph Beta
+
+Graph queries are SDK-only and disabled by default. Use `graph: true` in engine mode or set `MEMORYH_GRAPH=1` before opening. An explicit `graph: false` overrides the environment. Queries reject in store mode or when disabled.
+
+```js
+const { MemoryH } = require('@dumbo-ai/memoryh')
+
+async function explore(path) {
+  const db = await MemoryH.open(path, { mode: 'engine', graph: true, namespace: 'work' })
+  try {
+    const page = await db.graph({ limit: 20 })
+    for (const node of page.nodes) {
+      if (node.kind === 'memory') {
+        const matches = await db.related({ memory_id: node.memory_id, limit: 5 })
+        for (const match of matches) console.log(match.key, match.reasons)
+      } else {
+        const group = await db.graph({ node_id: node.id, limit: 10 })
+        console.log(node.label, group.edges)
+      }
+    }
+  } finally {
+    await db.close()
+  }
+}
+```
+
+Use `node.id` to expand any node and a memory's raw version ID (`node.memory_id`) for `related`. Continue a page with `after: page.next_after` while the cursor is non-null. Keep the node and filters unchanged. Both calls accept `namespace`, `tags`, `question_date` and `as_of_ms`. Omitting the namespace inherits the database default. Explicit `null` selects the unnamed namespace. Limits are 1–100, defaulting to 100 for `graph` and 10 for `related`.
+
+[Graph queries](../docs/server.md#browse-the-memory-graph) reuse existing summaries and leave recall unchanged. Without background distillation (`MEMORYH_DERIVED_VIEWS=0`) you can browse originals but there are no topic or entity links. The graph option does not start a generation service.
 
 ## Build from source
 

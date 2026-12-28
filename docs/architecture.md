@@ -188,6 +188,29 @@ flowchart LR
 
 清点原子按不可变 WAL 页加载。每个旁库缓存最近的 16 个已解码页面。L1 摘要目录仍保存在内存中。跨会话组卡可结合重复出现的开放主题和实体，按当前快照重新校验证据来源。
 
+#### 浏览记忆图谱
+
+**图谱 Beta 默认关闭**，只提供 SDK 只读接口。加载模型前设置 `MEMORYH_GRAPH=1` 即可启用，也可以按实例设置。显式布尔值优先，关闭时调用会明确报错。Rust 和 Python 需要启用 `engine` 特性，纯 Store 模式不提供图谱。
+
+- Rust 在 `MemoryEngine::open` 时传入 `models.with_graph(true)`。
+- Python 使用 `MemoryEngine.from_config("memoryh-data", graph=True)`，回调构造器也接受 `graph=True`。
+- Node.js 使用 `MemoryH.open("memoryh-data", { mode: 'engine', graph: true })`，详见[示例](../node/README.md#graph-beta)。
+
+图谱复用现有派生视图。只有同时启用图谱和后台蒸馏时，才在内存中维护原文版本到摘要的反向索引。重新打开时从已有摘要重建。图谱查询不调用模型，不改变普通检索和召回，也不会自动修改蒸馏配置。生成主题与实体需要可用的蒸馏模型。后台追赶时，未分类原文仍可单独浏览。若设置 `MEMORYH_DERIVED_VIEWS=0`，只有原文节点，`related` 返回空列表。
+
+```python
+page = engine.graph(namespace="work", limit=20)
+for node in page["nodes"]:
+    if node["kind"] == "memory":
+        print(engine.related(memory_id=node["memory_id"], namespace="work", limit=5))
+    else:
+        print(engine.graph(node["id"], namespace="work", limit=20)["edges"])
+```
+
+- 根页按实体、主题、未分组原文的顺序分页，每个实体或主题附一条原文示例。传节点 `id` 可双向展开，`related` 使用原文的版本 `memory_id`。两种调用都支持 `namespace`、`tags`、`question_date`、`as_of_ms`。
+- `limit` 为 1 到 100，图谱根页的示例和展开时的中心节点不占名额。下一页沿用节点和过滤条件，传入 `after=page["next_after"]`，值为 `None` 时结束。每页固定独立快照，`revision` 和 `distilled_through_revision` 分别标明原库与派生视图进度。
+- 每个标签和每条边都要求其支持摘要的全部引用可见且版本仍生效。更正或撤回后，失效引用会立即退出图谱。关联结果按共享主题和实体的数量降序排列，同分按原文版本 ID 排序。`reasons` 中的 `node_id` 和 `source_ids` 解释关联依据。共同主题本身无法证明因果关系。
+
 ### 4.4 证据窗重排、级联早停与预算化逐字交付（`yuanbao/`、`hop.rs`、`delivery.rs`）
 
 `MemoryEngine::retrieve_with_options` 固定读取快照并交给 `engine/search/`。`mod.rs` 负责规划、整题探针与召回，`rerank.rs` 负责候选选择和重排，`follow_up.rs` 合并后续跳的证据，`finish.rs` 选择并交付结果。各阶段共享候选 ID 与记录的对应关系、评分缓存和 `SearchProfile` 计数器。

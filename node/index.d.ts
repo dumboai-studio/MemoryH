@@ -8,8 +8,14 @@ export type OpenOptions = {
   cache_bytes?: number
   segment_bytes?: number
 } & (
-  | { mode?: 'store', config?: never, threads?: never }
-  | { mode: 'engine', config?: string, threads?: number }
+  | { mode?: 'store', config?: never, threads?: never, graph?: false }
+  | {
+      mode: 'engine'
+      config?: string
+      threads?: number
+      /** Beta. Overrides MEMORYH_GRAPH for this engine. Disabled by default. */
+      graph?: boolean
+    }
 )
 
 export interface Metadata {
@@ -29,13 +35,58 @@ export interface Write extends Partial<Metadata> {
   source?: string
 }
 
-export interface Search extends Scope {
-  query: string
-  top_k?: number
+interface QueryScope extends Scope {
   tags?: string[]
   question_date?: string
   as_of_ms?: number
+}
+
+export interface Search extends QueryScope {
+  query: string
+  top_k?: number
   hybrid?: boolean
+}
+
+/** Beta. Use node_id for expansion and next_after from the previous page for pagination. */
+export interface GraphQuery extends QueryScope {
+  node_id?: string
+  after?: string
+  limit?: number
+}
+
+export interface RelatedQuery extends QueryScope {
+  memory_id: string
+  limit?: number
+}
+
+export type GraphNode =
+  | { kind: 'topic' | 'entity', id: string, label: string }
+  | { kind: 'memory', id: string, memory_id: string, key: string, body: string }
+
+export interface GraphEdge {
+  from: string
+  to: string
+  source_ids: string[]
+}
+
+export interface GraphPage {
+  revision: number
+  distilled_through_revision: number
+  nodes: GraphNode[]
+  edges: GraphEdge[]
+  next_after: string | null
+}
+
+export interface RelationReason {
+  node_id: string
+  source_ids: string[]
+}
+
+export interface RelatedMemory {
+  id: string
+  key: string
+  body: string
+  reasons: RelationReason[]
 }
 
 interface Version {
@@ -103,6 +154,10 @@ export class MemoryH {
     project?: string, include_preferences?: boolean, max_chars?: number
   }): Promise<Hits<RecallRecord>>
   search(args: Search): Promise<SearchResult>
+  /** Beta. Read one page or expand a node. Requires graph-enabled engine mode. */
+  graph(args?: GraphQuery): Promise<GraphPage>
+  /** Beta. Find related originals by version ID, with supporting evidence. */
+  related(args: RelatedQuery): Promise<RelatedMemory[]>
   listMemories(args?: { namespace?: string, after?: string, limit?: number }): Promise<{
     records: MemoryRecord[], next_after: string | null
   }>
