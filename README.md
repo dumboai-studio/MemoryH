@@ -8,7 +8,25 @@ An embedded Rust memory engine with versioned records, local retrieval and a bui
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Node.js SDK](node/README.md) · [Python](#2-python-memoryh) · [Releases](https://github.com/dumboai-studio/MemoryH/releases)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-2563eb.svg)](LICENSE) [![LongMemEval-S: 95.2%](https://img.shields.io/badge/LongMemEval--S-95.2%25-16a34a.svg)](#longmemeval-s) [![LoCoMo: 94.81%](https://img.shields.io/badge/LoCoMo-94.81%25-16a34a.svg)](#locomo)
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="License: MIT" height="20" /></a>
+  <a href="node/README.md"><img src="https://img.shields.io/badge/Node.js-20%2B-339933.svg" alt="Node.js 20+" height="20" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12%2B-3776ab.svg" alt="Python 3.12+" height="20" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.89%2B-ea580c.svg" alt="Rust 1.89+" height="20" /></a>
+  <a href="docs/server.md"><img src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c3aed.svg" alt="MCP: stdio + HTTP" height="20" /></a>
+  <a href="#longmemeval-s"><img src="https://img.shields.io/badge/LongMemEval--S-95.2%25-16a34a.svg" alt="LongMemEval-S: 95.2%" height="20" /></a>
+  <a href="#locomo"><img src="https://img.shields.io/badge/LoCoMo-94.81%25-16a34a.svg" alt="LoCoMo: 94.81%" height="20" /></a>
+</p>
+
+| LongMemEval-S | LoCoMo | Local hot read | Open 1M rows |
+| :---: | :---: | :---: | :---: |
+| **95.2%** (476/500) | **94.81%** (1,460/1,540) | **0.33 µs** | **0.28–0.75 s** / 135 MiB |
+
+**97.45%** All-Gold Recall@20 · **4,908** avg. reader tokens on LongMemEval-S · **74.6%** smaller vector storage vs. FP32.
+
+<sub>Historical measured results: local retrieval (M4/M5 Max), cloud answering and grading; storage on M4 16 GiB, physical-memory median. [Evaluation settings and full results](#benchmarks).</sub>
+
+[Why MemoryH](#why-memoryh) · [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Documentation](#documentation)
 
 </div>
 
