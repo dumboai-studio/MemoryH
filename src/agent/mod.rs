@@ -16,16 +16,17 @@ mod backend;
 mod duplicates;
 #[cfg(feature = "engine")]
 mod graph;
+mod mutations;
 mod operations;
 mod retry;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    CompactionOptions, CompactionStats, Memory, MemoryFilter, MemoryMeta, Mutation, Record,
-    VectorStorage,
+    CompactionOptions, CompactionStats, Memory, MemoryFilter, MemoryMeta, Record, VectorStorage,
 };
 use backend::{Backend, SearchHits};
+pub use mutations::MAX_MUTATIONS;
 use serde_json::{Map, Value, json};
 use std::{
     path::PathBuf,
@@ -82,6 +83,8 @@ pub enum Operation {
     Remember,
     Recall,
     Compact,
+    Apply,
+    List,
 }
 
 impl Operation {
@@ -97,6 +100,8 @@ impl Operation {
             "get" => Self::Get,
             "audit" => Self::Audit,
             "compact" => Self::Compact,
+            "apply" => Self::Apply,
+            "list" => Self::List,
             _ => return None,
         })
     }
@@ -104,7 +109,12 @@ impl Operation {
     pub fn writes(self) -> bool {
         matches!(
             self,
-            Self::Put | Self::Replace | Self::Retract | Self::Remember | Self::Compact
+            Self::Put
+                | Self::Replace
+                | Self::Retract
+                | Self::Remember
+                | Self::Compact
+                | Self::Apply
         )
     }
 
@@ -126,6 +136,8 @@ impl Operation {
                 _ => false,
             },
             Self::Retract => matches!(field, "key" | "expected_id"),
+            Self::Apply => field == "mutations",
+            Self::List => matches!(field, "namespace" | "tags" | "after" | "limit"),
             Self::Get => matches!(field, "key" | "id" | "revision"),
             Self::Audit => matches!(field, "key" | "include_records"),
             Self::Compact => matches!(
@@ -233,9 +245,17 @@ impl MemoryService {
         match operation {
             Operation::Remember => self.remember_inner(args),
             Operation::Recall => self.recall_inner(args),
-            Operation::Put => self.put_memory(args),
-            Operation::Replace => self.replace_memory(args),
-            Operation::Retract => self.retract_memory(args),
+            Operation::Put | Operation::Replace | Operation::Retract => {
+                self.write_one(operation, args)
+            }
+            Operation::Apply => self.apply_mutations(args),
+            Operation::List => {
+                let filter = self.query_filter(args)?;
+                let after = opt_str(args, "after")?.unwrap_or_default();
+                let limit = usize::try_from(opt_u64(args, "limit")?.unwrap_or(50))
+                    .map_err(|_| "limit is too large")?;
+                self.list_page(&filter, &after, limit)
+            }
             Operation::Search => self.search_memory(args),
             Operation::Get => self.get_memory(args),
             Operation::Audit => self.audit_memory(args),
@@ -296,59 +316,6 @@ impl MemoryService {
         })
     }
 
-    fn put_memory(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
-        let memory = self.build_memory(args, None)?;
-        let id = memory.id.clone();
-        let key = memory.key.clone();
-        let revision = self.backend.apply(&[Mutation::Put(memory)])?;
-        Ok(json!({
-            "status": "committed",
-            "id": id,
-            "key": key,
-            "revision": revision,
-        }))
-    }
-
-    fn replace_memory(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
-        let expected_id = req_str(args, "expected_id")?;
-        let current = self
-            .backend
-            .get(&original_key(args)?)?
-            .filter(|r| r.memory.id == expected_id)
-            .ok_or_else(|| crate::Error::Conflict("expected_id is no longer active".into()))?;
-        // Inherit exactly the version guarded by the CAS below, including its
-        // namespace when the caller did not explicitly supply one.
-        let memory = self.build_memory(args, Some(&current.memory))?;
-        let id = memory.id.clone();
-        let key = memory.key.clone();
-        let revision = self.backend.apply(&[Mutation::Replace {
-            expected_id: expected_id.clone(),
-            memory,
-        }])?;
-        Ok(json!({
-            "status": "replaced",
-            "id": id,
-            "key": key,
-            "supersedes": expected_id,
-            "revision": revision,
-        }))
-    }
-
-    fn retract_memory(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
-        let key = original_key(args)?;
-        let expected_id = req_str(args, "expected_id")?;
-        let revision = self.backend.apply(&[Mutation::Retract {
-            key: key.clone(),
-            expected_id: expected_id.clone(),
-        }])?;
-        Ok(json!({
-            "status": "retracted",
-            "key": key,
-            "retracted_id": expected_id,
-            "revision": revision,
-        }))
-    }
-
     fn query_filter(&self, args: &Map<String, Value>) -> Result<MemoryFilter, ServiceError> {
         Ok(MemoryFilter {
             namespace: resolve_namespace(args, self.default_namespace.as_deref())?,
@@ -370,11 +337,7 @@ impl MemoryService {
     fn search_memory(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
         let top_k = search_limit(args)?;
         let hits = self.search(args, top_k, Default::default())?;
-        let payload = json!({
-            "mode": self.backend.mode_name(),
-            "count": hits.ranked.len(),
-            "records": hits.ranked.iter().map(record_json).collect::<Vec<_>>(),
-        });
+        let payload = self.hits_json(hits.ranked.into_iter().map(record_json).collect());
         #[cfg(feature = "engine")]
         if let Some((blocks, recomputed, scoped)) = hits.evidence {
             let mut payload = payload;
@@ -386,10 +349,41 @@ impl MemoryService {
         Ok(payload)
     }
 
+    fn hits_json(&self, records: Vec<Value>) -> Value {
+        let mut payload = json!({"mode": self.backend.mode_name(), "count": records.len()});
+        payload["records"] = Value::Array(records);
+        payload
+    }
+
     /// List active keys in lexicographic order, strictly after the supplied cursor.
     pub fn list_memories(
         &self,
         namespace: Option<String>,
+        after: &str,
+        limit: usize,
+    ) -> Result<Value, ServiceError> {
+        self.list_memories_with_tags(namespace, Vec::new(), after, limit)
+    }
+
+    /// List active keys carrying every requested tag. As in list_memories,
+    /// an empty namespace explicitly selects unnamed records.
+    pub fn list_memories_with_tags(
+        &self,
+        namespace: Option<String>,
+        tags: Vec<String>,
+        after: &str,
+        limit: usize,
+    ) -> Result<Value, ServiceError> {
+        let namespace = namespace
+            .or_else(|| self.default_namespace.clone())
+            .filter(|ns| !ns.is_empty());
+        let filter = MemoryFilter { namespace, tags };
+        self.list_page(&filter, after, limit)
+    }
+
+    fn list_page(
+        &self,
+        filter: &MemoryFilter,
         after: &str,
         limit: usize,
     ) -> Result<Value, ServiceError> {
@@ -398,18 +392,11 @@ impl MemoryService {
                 "limit must be between 1 and 100".into(),
             ));
         }
-        let namespace = namespace
-            .or_else(|| self.default_namespace.clone())
-            .filter(|ns| !ns.is_empty());
-        let filter = MemoryFilter {
-            namespace,
-            tags: vec![],
-        };
-        let (records, more) = self.backend.list(&filter, after, limit)?;
+        let (records, more) = self.backend.list(filter, after, limit)?;
         let next_after = records.last().filter(|_| more).map(|r| &r.memory.key);
-        Ok(
-            json!({"records":records.iter().map(record_json).collect::<Vec<_>>(), "next_after": next_after}),
-        )
+        let mut page = json!({"next_after": next_after});
+        page["records"] = Value::Array(records.into_iter().map(record_json).collect());
+        Ok(page)
     }
 
     fn get_memory(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
@@ -427,10 +414,11 @@ impl MemoryService {
             }
         };
         Ok(match record {
-            Some(r) => json!({
-                "found": true,
-                "record": record_json(&r),
-            }),
+            Some(r) => {
+                let mut result = json!({"found": true});
+                result["record"] = record_json(r);
+                result
+            }
             None => json!({ "found": false }),
         })
     }
@@ -460,15 +448,13 @@ impl MemoryService {
                 && let Some(id) = &v.id
                 && let Some(rec) = self.backend.get_by_id(id)?
             {
-                entry["record"] = record_json(&rec);
+                entry["record"] = record_json(rec);
             }
             items.push(entry);
         }
-        Ok(json!({
-            "key": key,
-            "current_revision": current_revision,
-            "versions": items,
-        }))
+        let mut history = json!({"key": key, "current_revision": current_revision});
+        history["versions"] = Value::Array(items);
+        Ok(history)
     }
 
     fn compact(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {
@@ -601,19 +587,23 @@ fn resolve_namespace(
     }
 }
 
-fn record_json(record: &Record) -> Value {
-    let mut obj = json!({
-        "id": record.memory.id,
-        "key": record.memory.key,
-        "source": record.memory.source,
-        "body": record.memory.body,
-        "revision": record.revision,
-    });
-    if let Some(prev) = &record.supersedes {
-        obj["supersedes"] = Value::String(prev.clone());
+fn record_json(record: Record) -> Value {
+    let m = record.memory;
+    let mut obj = Map::from_iter([
+        ("id".into(), Value::String(m.id)),
+        ("key".into(), Value::String(m.key)),
+        ("source".into(), Value::String(m.source)),
+        ("body".into(), Value::String(m.body)),
+        ("revision".into(), Value::from(record.revision)),
+    ]);
+    if let Some(prev) = record.supersedes {
+        obj.insert("supersedes".into(), Value::String(prev));
     }
-    if let Some(meta) = &record.memory.meta {
-        obj["meta"] = serde_json::to_value(meta).unwrap_or(Value::Null);
+    if let Some(meta) = m.meta {
+        obj.insert(
+            "meta".into(),
+            serde_json::to_value(meta).unwrap_or(Value::Null),
+        );
     }
-    obj
+    Value::Object(obj)
 }

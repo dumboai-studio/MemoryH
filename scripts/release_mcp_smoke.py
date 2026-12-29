@@ -44,11 +44,19 @@ def exercise(binary, home, old_id=None):
                 "clientInfo": {"name": "release-smoke", "version": "1"},
             })
             rpc("notifications/initialized", notification=True)
-            assert len(rpc("tools/list")["tools"]) == 9
+            names = {tool["name"] for tool in rpc("tools/list")["tools"]}
+            assert {"memory_apply", "memory_list"} <= names and len(names) == 11
             if old_id is None:
+                applied = call("memory_apply", mutations=[
+                    {"op": "put", "key": "a", "body": "apple"},
+                    {"op": "put", "key": "b", "body": "banana"},
+                ])
+                assert [v["revision"] for v in applied["results"]] == [applied["revision"]] * 2
                 old_id = call("memory_remember", key=key, body=old)["id"]
                 newer = call("memory_remember", key=key, body=new, expected_id=old_id)
                 assert newer["id"] != old_id, newer
+            assert call("memory_list", limit=1)["next_after"] == "a"
+            assert call("memory_list", after="a", limit=1)["records"][0]["key"] == "b"
             hits = json.dumps(call("memory_search", query="Release sync", top_k=5))
             assert new in hits and old not in hits, hits
             historical = json.dumps(call("memory_get", id=old_id))
@@ -69,4 +77,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         home = pathlib.Path(directory).resolve()
         exercise(binary, home, exercise(binary, home))
-    print("PASS: 9 tools, current search Thursday only, old ID Tuesday, restart persisted")
+    print("PASS: 11 tools, atomic writes and pagination, current search Thursday only, old ID Tuesday, restart persisted")

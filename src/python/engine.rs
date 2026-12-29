@@ -387,18 +387,36 @@ impl PyMemoryEngine {
         self.agent_call(py, Operation::Recall, [("query", query)], options)
     }
 
+    /// Atomically apply a list of raw put, replace and retract dictionaries.
+    fn apply_mutations(
+        &self,
+        py: Python<'_>,
+        mutations: &Bound<'_, pyo3::types::PyList>,
+    ) -> PyResult<Py<PyAny>> {
+        let service = self.service()?;
+        let items: Value = pythonize::depythonize(mutations.as_any())?;
+        let args = Map::from_iter([("mutations".into(), items)]);
+        let result = py
+            .detach(|| service.execute(Operation::Apply, &args))
+            .map_err(service_error)?;
+        Ok(pythonize::pythonize(py, &result)?.unbind())
+    }
+
     /// Return an active page of records and the next_after cursor (None at the end).
-    #[pyo3(signature = (*, namespace=None, after="", limit=50))]
+    #[pyo3(signature = (*, namespace=None, after="", limit=50, tags=None))]
     fn list_memories(
         &self,
         py: Python<'_>,
         namespace: Option<String>,
         after: &str,
         limit: usize,
+        tags: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
         let service = self.service()?;
         let result = py
-            .detach(|| service.list_memories(namespace, after, limit))
+            .detach(|| {
+                service.list_memories_with_tags(namespace, tags.unwrap_or_default(), after, limit)
+            })
             .map_err(service_error)?;
         Ok(pythonize::pythonize(py, &result)?.unbind())
     }

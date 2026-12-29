@@ -55,6 +55,8 @@ claude mcp add memoryh -- memoryh-mcp --dir ~/.memoryh --namespace personal
 
 Use the installed launcher on your `PATH` (by default `~/.local/bin`). The agent can remember and recall facts, update a version, or inspect history through [the MCP tools](docs/mcp.md#7-工具参考与模式边界).
 
+When building this revision from source, use `memory_apply` to commit up to 128 related changes together. Use `memory_list` to browse active records by namespace and tags without invoking a model. [Batch and pagination examples](docs/server.md#commit-related-changes-together)
+
 For several agents, start one server with an authentication token and connect each client:
 
 ```sh
@@ -163,6 +165,8 @@ Standalone Engine archives are not yet published in Releases; the engine can be 
 | Compact vector storage across 500 evaluation stores | 74.6% smaller than FP32; Recall@20 unchanged |
 
 These are measured runs from the repository's evaluation history, not guarantees for all workloads or a rerun on every release. Answer accuracy includes the specified reader and judge; local retrieval does not mean the whole benchmark was offline. See [full results and comparisons](docs/benchmark-comparisons.md) and [reproduction commands](docs/benchmarks.md).
+
+In a [100,000-record loopback test](benchmarks/reports/agent-workload-20261229.md) on an M4, median page reads fell from 18.87 ms to 0.17 ms and broad keyword searches from 11.93 ms to 0.28 ms with mixed segments. The report includes P95, concurrent requests, batch imports and controls for short reads.
 
 ## Architecture
 

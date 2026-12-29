@@ -1094,3 +1094,130 @@ fn inherited_terms_survive_an_empty_visible_body_vocabulary() -> memoryh::Result
     drop(db);
     check(&mut open()?)
 }
+
+#[test]
+fn active_pages_merge_logical_keys_across_edits_seals_and_reopen() -> memoryh::Result<()> {
+    use memoryh::{MemoryFilter, MemoryMeta, SharedStore};
+
+    let dir = tempdir()?;
+    let db = Store::open(dir.path(), Options::default())?.into_shared();
+    let row = |i: usize, version: u8| {
+        let key = format!("事项/{i:04}");
+        memory(&format!("v{version}-{i}"), &key, "release").with_metadata(MemoryMeta {
+            namespace: (!i.is_multiple_of(3)).then(|| "team".into()),
+            tags: if [1, 11, 25, 55].contains(&i) {
+                vec!["tiny".into()]
+            } else if i.is_multiple_of(2) {
+                vec!["even".into()]
+            } else {
+                vec![]
+            },
+            session_id: Some("session".into()),
+            turn_index: Some((600 - i) as u64),
+            ..Default::default()
+        })
+    };
+    for part in 0..3 {
+        db.apply(
+            &(part..600)
+                .step_by(3)
+                .rev()
+                .map(|i| Mutation::Put(row(i, 0)))
+                .collect::<Vec<_>>(),
+        )?;
+        if part < 2 {
+            db.compact_vectors()?;
+        }
+    }
+    let changes = (0..600)
+        .step_by(4)
+        .flat_map(|i| {
+            let replace = Mutation::Replace {
+                memory: row(i, 1),
+                expected_id: row(i, 0).id,
+            };
+            let next = if i % 8 == 0 {
+                Mutation::Retract {
+                    key: row(i, 0).key,
+                    expected_id: row(i, 1).id,
+                }
+            } else {
+                Mutation::Replace {
+                    memory: row(i, 2),
+                    expected_id: row(i, 1).id,
+                }
+            };
+            [replace, next]
+        })
+        .collect::<Vec<_>>();
+    db.apply(&changes)?;
+    db.compact_vectors()?;
+    db.apply(&[
+        Mutation::Put(row(8, 3)),
+        Mutation::Retract {
+            key: row(6, 0).key,
+            expected_id: row(6, 0).id,
+        },
+    ])?;
+    let check = |db: &SharedStore| -> memoryh::Result<()> {
+        for namespace in [None, Some("team"), Some("unknown")] {
+            for tags in [vec![], vec!["even".to_owned()], vec!["tiny".to_owned()]] {
+                let filter = MemoryFilter {
+                    namespace: namespace.map(str::to_owned),
+                    tags,
+                };
+                let expected: Vec<_> = (0..600)
+                    .filter(|&i| i != 6 && (i % 8 != 0 || i == 8))
+                    .map(|i| {
+                        row(
+                            i,
+                            if i == 8 {
+                                3
+                            } else if i % 4 == 0 {
+                                2
+                            } else {
+                                0
+                            },
+                        )
+                    })
+                    .filter(|m| {
+                        let meta = m.meta.as_ref().unwrap();
+                        meta.namespace == filter.namespace
+                            && filter.tags.iter().all(|t| meta.tags.contains(t))
+                    })
+                    .collect();
+                for limit in [1, 17, usize::MAX] {
+                    let mut after = String::new();
+                    let mut seen = Vec::new();
+                    loop {
+                        let (page, more) = db.list(&filter, &after, limit)?;
+                        assert!(page.len() <= limit);
+                        seen.extend(page.into_iter().map(|r| r.memory));
+                        assert_eq!(more, seen.len() < expected.len());
+                        if !more {
+                            break;
+                        }
+                        after = seen.last().unwrap().key.clone();
+                    }
+                    assert_eq!(seen, expected);
+                }
+                let (page, more) = db.list(&filter, "事项/0042x", 3)?;
+                let rest = expected
+                    .iter()
+                    .filter(|m| m.key.as_str() > "事项/0042x")
+                    .collect::<Vec<_>>();
+                assert_eq!(more, rest.len() > 3);
+                assert_eq!(
+                    page.iter().map(|r| &r.memory).collect::<Vec<_>>(),
+                    &rest[..rest.len().min(3)]
+                );
+                assert_eq!(db.list(&filter, "事项/9999", 1)?, (vec![], false));
+            }
+        }
+        assert!(db.list(&Default::default(), "", 0).is_err());
+        Ok(())
+    };
+    check(&db)?;
+    drop(db);
+    check(&Store::open(dir.path(), Options::default())?.into_shared())
+}

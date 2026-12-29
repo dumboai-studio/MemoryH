@@ -35,6 +35,16 @@ export interface Write extends Partial<Metadata> {
   source?: string
 }
 
+export type Mutation =
+  | (Write & { op: 'put', id?: string })
+  | (Write & { op: 'replace', id?: string, expected_id: string })
+  | { op: 'retract', key: string, expected_id: string }
+
+export type MutationResult =
+  | (Version & { status: 'committed' })
+  | (Version & { status: 'replaced', supersedes: string })
+  | { status: 'retracted', key: string, revision: number, retracted_id: string }
+
 export type RememberResult =
   | (Version & {
       status: 'created' | 'replaced' | 'unchanged'
@@ -175,7 +185,7 @@ export class MemoryH {
   graph(args?: GraphQuery): Promise<GraphPage>
   /** Beta. Find related originals by version ID, with supporting evidence. */
   related(args: RelatedQuery): Promise<RelatedMemory[]>
-  listMemories(args?: { namespace?: string, after?: string, limit?: number }): Promise<{
+  listMemories(args?: { namespace?: string, tags?: string[], after?: string, limit?: number }): Promise<{
     records: MemoryRecord[], next_after: string | null
   }>
   get(args: { key: string, revision?: number } | { id: string }): Promise<
@@ -183,6 +193,8 @@ export class MemoryH {
   >
   audit(): Promise<StoreInfo>
   audit(args: { key: string, include_records?: boolean }): Promise<History>
+  /** Commit 1–128 raw writes atomically. Results follow input order. */
+  apply(args: { mutations: Mutation[] }): Promise<{ revision: number, results: MutationResult[] }>
   put(args: Write & { id?: string }): Promise<Version & { status: 'committed' }>
   replace(args: Write & { id?: string, expected_id: string }): Promise<Version & { status: 'replaced' }>
   retract(args: { key: string, expected_id: string }): Promise<{

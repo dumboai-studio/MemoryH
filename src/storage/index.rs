@@ -258,7 +258,7 @@ impl Index {
                     if entry.indexed {
                         let index_key = crate::metadata::index_key(key, meta.as_deref());
                         if index_key != key && self.query_heads.is_none() {
-                            self.query_heads = Some(self.heads.clone());
+                            self.query_heads = Some(self.heads.projection());
                         }
                         let prepared = text.unwrap_or_else(|| {
                             retrieval::PreparedText::new(&index_key, body, meta.as_deref())

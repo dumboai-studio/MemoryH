@@ -373,10 +373,7 @@ impl Store {
                 .retrieve_ids(queries, options, method, filter)?
         }
         .iter()
-        .map(|id| {
-            self.get_by_id(id)?
-                .ok_or_else(|| Error::Corrupt(format!("missing indexed record {id:?}")))
-        })
+        .map(|id| self.reader.load_known(id, &self.index.by_id))
         .collect()
     }
 
@@ -388,10 +385,7 @@ impl Store {
     pub fn get_at(&mut self, key: &str, revision: u64) -> Result<Option<Record>> {
         self.ensure_available()?;
         match self.index.head_at(key, revision) {
-            Some(id) => {
-                let location = self.index.by_id.get(id).expect("indexed head");
-                self.reader.load(id, location).map(Some)
-            }
+            Some(id) => self.reader.load_known(id, &self.index.by_id).map(Some),
             None => Ok(None),
         }
     }
@@ -487,6 +481,18 @@ impl Store {
 }
 
 impl RecordReader {
+    // The pinned head or retrieval index already established membership.
+    // Immutable IDs make a second checkpoint lookup unnecessary on a hit.
+    fn load_known(&self, id: &str, locations: &Locations) -> Result<Record> {
+        if let Some(record) = self.cache.shard(id).lock().unwrap().get(id) {
+            return Ok(record);
+        }
+        let location = locations
+            .get(id)
+            .ok_or_else(|| Error::Corrupt(format!("missing indexed record {id:?}")))?;
+        self.load_miss(id, location)
+    }
+
     pub(super) fn load(&self, id: &str, record: RecordLocation) -> Result<Record> {
         let shard = self.cache.shard(id);
         if let Some(record) = shard.lock().unwrap().get(id) {

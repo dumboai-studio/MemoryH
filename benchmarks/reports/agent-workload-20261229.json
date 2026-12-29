@@ -1,0 +1,1327 @@
+{
+  "date": "2026-12-29",
+  "baseline": "9f82b16f4fd2370f79fac52ff6900af52c92eb7d",
+  "candidate": "9f514f22876ed1990f3bde62ee649b4f6ad5ad4f",
+  "http": {
+    "mixed": {
+      "layout": "mixed",
+      "rows": 100000,
+      "clients": 192,
+      "bursts_per_run": 5,
+      "samples_per_run": 50,
+      "runs_per_build": 4,
+      "list": {
+        "p50_us": {
+          "baseline": 18870.54,
+          "candidate": 168.46,
+          "factor": 112.01792710435711
+        },
+        "p95_us": {
+          "baseline": 33405.71,
+          "candidate": 254.88,
+          "factor": 131.06446170747017
+        }
+      },
+      "search": {
+        "p50_us": {
+          "baseline": 11930.33,
+          "candidate": 284.92,
+          "factor": 41.872560718798255
+        },
+        "p95_us": {
+          "baseline": 13933.0,
+          "candidate": 608.87,
+          "factor": 22.883374119270123
+        }
+      },
+      "recall": {
+        "p50_us": {
+          "baseline": 12079.42,
+          "candidate": 297.92,
+          "factor": 40.545851235230934
+        },
+        "p95_us": {
+          "baseline": 12973.17,
+          "candidate": 425.75,
+          "factor": 30.471332941867292
+        }
+      },
+      "import50": {
+        "p50_us": {
+          "baseline": 242585.21,
+          "candidate": 7763.37,
+          "factor": 31.24741059617151
+        },
+        "p95_us": {
+          "baseline": 408963.79,
+          "candidate": 13264.63,
+          "factor": 30.831149455356087
+        }
+      },
+      "tagged": {
+        "p50_us": {
+          "baseline": 1458.54,
+          "candidate": 163.79,
+          "factor": 8.904939251480554
+        },
+        "p95_us": {
+          "baseline": 2005.58,
+          "candidate": 386.21,
+          "factor": 5.1929779135703376
+        }
+      },
+      "rare": {
+        "p50_us": {
+          "baseline": 88.25,
+          "candidate": 85.5,
+          "factor": 1.0321637426900585
+        },
+        "p95_us": {
+          "baseline": 119.46,
+          "candidate": 234.13,
+          "factor": 0.5102293597573997
+        }
+      },
+      "get": {
+        "p50_us": {
+          "baseline": 78.63,
+          "candidate": 74.54,
+          "factor": 1.0548698685269653
+        },
+        "p95_us": {
+          "baseline": 89.87,
+          "candidate": 110.79,
+          "factor": 0.8111742937088184
+        }
+      },
+      "small_list": {
+        "p50_us": {
+          "baseline": 29425.08,
+          "candidate": 85.71,
+          "factor": 343.3097654882745
+        },
+        "p95_us": {
+          "baseline": 31441.42,
+          "candidate": 148.54,
+          "factor": 211.66971859431803
+        }
+      },
+      "calls_per_import": {
+        "baseline": 50,
+        "candidate": 1,
+        "factor": 50.0
+      },
+      "burst_requests": 3840,
+      "ok_1s": {
+        "baseline": 328,
+        "candidate": 3840,
+        "factor": 11.707317073170731
+      },
+      "binary_sha256": [
+        "f10e11c050142b40d6e477cf76ffc6798c47cb352284557c985ec3ebda7f0ffc",
+        "76d77ae5b6ebcc9a04372a36ec9cc9f95cbc7d02e34bd74955e1fe789dcd121a"
+      ],
+      "digests": {
+        "list": {
+          "sha256": "eea5247a01c990d56f3de0bf4c39df16fdf57ccb4d25fb4c516e89568b13036d",
+          "warmup_sha256": "5c3f10713f38d03d14c93f10e32266cc3a6f7569296ab1ec615cd35fbfe522fd"
+        },
+        "search": {
+          "sha256": "175c49f2cd6fb743e90a3afbe5781c047fd761d1a74a651322a30c46d881df9c",
+          "warmup_sha256": "2704d706a95641e1975ad2c168e33c58493a47fc20250cd5f75d0558de59839d"
+        },
+        "recall": {
+          "sha256": "c777e963dde339fb7f7e7f8489a3d482ff00c8500b5b065af56b7e269a297f6c",
+          "warmup_sha256": "2a8a5a0f1821b518b48806ccad3eccbda1a6a6d297a5a48a71f10ffd4a79122b"
+        },
+        "import50": {
+          "sha256": "1fb2df794318324e01277e72401d458b7999494a821c12ebb3d0bb0fffc29d8a",
+          "warmup_sha256": "fd1455ca32a81473adcf0f86d2bf5f12762a0afa5c89c21f3b1d4ece39cd5ee7"
+        },
+        "tagged": {
+          "sha256": "6d4a4f1877071d239c9cba05946dfd84a161ed68b1ffa3e11d16626061809123",
+          "warmup_sha256": "93c3f77c411eb6a32f2f0354b31149723b659dbbdb3e77aa1cc27e307b226b3c"
+        },
+        "rare": {
+          "sha256": "0291f90586bc93ff5b99f86c3c44388de33c303b3a0e2150cbd7fba34e35ac1d",
+          "warmup_sha256": "a6b5441243ad5b54500db7d3149929526b63ea9f3e152d35f748b4ae35a9741e"
+        },
+        "get": {
+          "sha256": "fa9ac98ecccc0f7ff647619ef12435f1c2c78c9f36197e1eb5685197a1e62ca7",
+          "warmup_sha256": "e7d2cb341d509837c619c404ef537c72a8951893f4ccd04ec83b9ea3ed63e8c8"
+        },
+        "small_list": {
+          "sha256": "9f76fe7f141733f0bb096391b96c007062d6a670e8639a87731324a784c7faad",
+          "warmup_sha256": "fa88649d5ec52be997d0a22cfa17c5b335cb788a6525db281ab9205db707a618"
+        }
+      },
+      "warmup_us": {
+        "list": [
+          [
+            10773.25,
+            8648.71,
+            10678.25,
+            8972.67
+          ],
+          [
+            2077.96,
+            2578.58,
+            4008.04,
+            3870.92
+          ]
+        ],
+        "search": [
+          [
+            13118.42,
+            12359.42,
+            13216.71,
+            13595.13
+          ],
+          [
+            1164.25,
+            1089.62,
+            1174.29,
+            1718.12
+          ]
+        ],
+        "recall": [
+          [
+            11917.63,
+            11424.58,
+            12263.54,
+            11900.17
+          ],
+          [
+            499.83,
+            596.17,
+            666.88,
+            574.25
+          ]
+        ],
+        "import50": [
+          [
+            366603.96,
+            318644.62,
+            244246.83,
+            213814.17
+          ],
+          [
+            10298.08,
+            15439.33,
+            15448.0,
+            9418.33
+          ]
+        ],
+        "tagged": [
+          [
+            1788.13,
+            1772.58,
+            2590.54,
+            2104.83
+          ],
+          [
+            543.42,
+            557.17,
+            1157.75,
+            639.08
+          ]
+        ],
+        "rare": [
+          [
+            124.5,
+            111.96,
+            218.75,
+            276.08
+          ],
+          [
+            96.62,
+            93.5,
+            102.46,
+            91.25
+          ]
+        ],
+        "get": [
+          [
+            57.33,
+            97.04,
+            124.79,
+            91.13
+          ],
+          [
+            102.04,
+            86.25,
+            117.88,
+            104.71
+          ]
+        ],
+        "small_list": [
+          [
+            30066.12,
+            29270.46,
+            32088.0,
+            30452.96
+          ],
+          [
+            358.37,
+            115.08,
+            292.63,
+            145.04
+          ]
+        ]
+      },
+      "status": [
+        {
+          "ok": 328,
+          "overloaded": 3512,
+          "p95_success_ms": 68.9,
+          "slowest_success_ms": 85.07
+        },
+        {
+          "ok": 3840,
+          "overloaded": 0,
+          "p95_success_ms": 8.91,
+          "slowest_success_ms": 11.35
+        }
+      ],
+      "min_required_factor": 11.707317073170731
+    },
+    "tail": {
+      "layout": "tail",
+      "rows": 100000,
+      "clients": 192,
+      "bursts_per_run": 5,
+      "samples_per_run": 50,
+      "runs_per_build": 4,
+      "list": {
+        "p50_us": {
+          "baseline": 49042.17,
+          "candidate": 174.5,
+          "factor": 281.04395415472777
+        },
+        "p95_us": {
+          "baseline": 83296.04,
+          "candidate": 265.92,
+          "factor": 313.2372141997593
+        }
+      },
+      "search": {
+        "p50_us": {
+          "baseline": 14844.29,
+          "candidate": 293.75,
+          "factor": 50.53375319148937
+        },
+        "p95_us": {
+          "baseline": 16512.63,
+          "candidate": 580.96,
+          "factor": 28.423006747452494
+        }
+      },
+      "recall": {
+        "p50_us": {
+          "baseline": 14811.13,
+          "candidate": 292.83,
+          "factor": 50.57927807943175
+        },
+        "p95_us": {
+          "baseline": 16216.21,
+          "candidate": 593.42,
+          "factor": 27.326699470863808
+        }
+      },
+      "import50": {
+        "p50_us": {
+          "baseline": 230325.71,
+          "candidate": 6149.88,
+          "factor": 37.45206573136386
+        },
+        "p95_us": {
+          "baseline": 361659.62,
+          "candidate": 8338.13,
+          "factor": 43.374188217262144
+        }
+      },
+      "tagged": {
+        "p50_us": {
+          "baseline": 2997.96,
+          "candidate": 204.79,
+          "factor": 14.639191366765957
+        },
+        "p95_us": {
+          "baseline": 5407.0,
+          "candidate": 282.12,
+          "factor": 19.165603289380407
+        }
+      },
+      "rare": {
+        "p50_us": {
+          "baseline": 89.92,
+          "candidate": 89.42,
+          "factor": 1.0055915902482666
+        },
+        "p95_us": {
+          "baseline": 1147.63,
+          "candidate": 150.33,
+          "factor": 7.634071708907071
+        }
+      },
+      "get": {
+        "p50_us": {
+          "baseline": 81.92,
+          "candidate": 79.17,
+          "factor": 1.0347353795629657
+        },
+        "p95_us": {
+          "baseline": 1492.75,
+          "candidate": 90.67,
+          "factor": 16.463549134223005
+        }
+      },
+      "small_list": {
+        "p50_us": {
+          "baseline": 63985.08,
+          "candidate": 74.71,
+          "factor": 856.4459911658413
+        },
+        "p95_us": {
+          "baseline": 142470.83,
+          "candidate": 88.87,
+          "factor": 1603.1375042196464
+        }
+      },
+      "calls_per_import": {
+        "baseline": 50,
+        "candidate": 1,
+        "factor": 50.0
+      },
+      "burst_requests": 3840,
+      "ok_1s": {
+        "baseline": 323,
+        "candidate": 3840,
+        "factor": 11.888544891640867
+      },
+      "binary_sha256": [
+        "f10e11c050142b40d6e477cf76ffc6798c47cb352284557c985ec3ebda7f0ffc",
+        "76d77ae5b6ebcc9a04372a36ec9cc9f95cbc7d02e34bd74955e1fe789dcd121a"
+      ],
+      "digests": {
+        "list": {
+          "sha256": "eea5247a01c990d56f3de0bf4c39df16fdf57ccb4d25fb4c516e89568b13036d",
+          "warmup_sha256": "5c3f10713f38d03d14c93f10e32266cc3a6f7569296ab1ec615cd35fbfe522fd"
+        },
+        "search": {
+          "sha256": "175c49f2cd6fb743e90a3afbe5781c047fd761d1a74a651322a30c46d881df9c",
+          "warmup_sha256": "2704d706a95641e1975ad2c168e33c58493a47fc20250cd5f75d0558de59839d"
+        },
+        "recall": {
+          "sha256": "c777e963dde339fb7f7e7f8489a3d482ff00c8500b5b065af56b7e269a297f6c",
+          "warmup_sha256": "2a8a5a0f1821b518b48806ccad3eccbda1a6a6d297a5a48a71f10ffd4a79122b"
+        },
+        "import50": {
+          "sha256": "1fb2df794318324e01277e72401d458b7999494a821c12ebb3d0bb0fffc29d8a",
+          "warmup_sha256": "fd1455ca32a81473adcf0f86d2bf5f12762a0afa5c89c21f3b1d4ece39cd5ee7"
+        },
+        "tagged": {
+          "sha256": "6d4a4f1877071d239c9cba05946dfd84a161ed68b1ffa3e11d16626061809123",
+          "warmup_sha256": "93c3f77c411eb6a32f2f0354b31149723b659dbbdb3e77aa1cc27e307b226b3c"
+        },
+        "rare": {
+          "sha256": "0291f90586bc93ff5b99f86c3c44388de33c303b3a0e2150cbd7fba34e35ac1d",
+          "warmup_sha256": "a6b5441243ad5b54500db7d3149929526b63ea9f3e152d35f748b4ae35a9741e"
+        },
+        "get": {
+          "sha256": "fa9ac98ecccc0f7ff647619ef12435f1c2c78c9f36197e1eb5685197a1e62ca7",
+          "warmup_sha256": "e7d2cb341d509837c619c404ef537c72a8951893f4ccd04ec83b9ea3ed63e8c8"
+        },
+        "small_list": {
+          "sha256": "9f76fe7f141733f0bb096391b96c007062d6a670e8639a87731324a784c7faad",
+          "warmup_sha256": "fa88649d5ec52be997d0a22cfa17c5b335cb788a6525db281ab9205db707a618"
+        }
+      },
+      "warmup_us": {
+        "list": [
+          [
+            21870.71,
+            22703.17,
+            20556.5,
+            21851.46
+          ],
+          [
+            4053.79,
+            2991.25,
+            4550.5,
+            5094.83
+          ]
+        ],
+        "search": [
+          [
+            15762.29,
+            19902.54,
+            15018.12,
+            14253.46
+          ],
+          [
+            2748.46,
+            1435.83,
+            2167.67,
+            2660.54
+          ]
+        ],
+        "recall": [
+          [
+            14803.79,
+            15179.71,
+            15995.71,
+            13963.42
+          ],
+          [
+            645.37,
+            505.17,
+            598.46,
+            513.38
+          ]
+        ],
+        "import50": [
+          [
+            190039.04,
+            314435.17,
+            380278.58,
+            239186.62
+          ],
+          [
+            6550.13,
+            5753.25,
+            5604.96,
+            6976.04
+          ]
+        ],
+        "tagged": [
+          [
+            3260.25,
+            3341.12,
+            5994.13,
+            3046.33
+          ],
+          [
+            963.04,
+            1631.54,
+            846.71,
+            938.25
+          ]
+        ],
+        "rare": [
+          [
+            143.88,
+            634.83,
+            276.58,
+            144.92
+          ],
+          [
+            124.54,
+            112.83,
+            89.5,
+            90.79
+          ]
+        ],
+        "get": [
+          [
+            88.46,
+            1629.29,
+            89.58,
+            96.0
+          ],
+          [
+            98.04,
+            93.46,
+            111.5,
+            87.96
+          ]
+        ],
+        "small_list": [
+          [
+            63829.46,
+            173239.63,
+            64489.0,
+            65543.25
+          ],
+          [
+            154.46,
+            152.04,
+            209.08,
+            111.29
+          ]
+        ]
+      },
+      "status": [
+        {
+          "ok": 323,
+          "overloaded": 3517,
+          "p95_success_ms": 269.32,
+          "slowest_success_ms": 489.46
+        },
+        {
+          "ok": 3840,
+          "overloaded": 0,
+          "p95_success_ms": 8.82,
+          "slowest_success_ms": 10.77
+        }
+      ],
+      "min_required_factor": 11.888544891640867
+    },
+    "sealed": {
+      "layout": "sealed",
+      "rows": 100000,
+      "clients": 192,
+      "bursts_per_run": 5,
+      "samples_per_run": 50,
+      "runs_per_build": 4,
+      "list": {
+        "p50_us": {
+          "baseline": 10521.96,
+          "candidate": 160.0,
+          "factor": 65.76225
+        },
+        "p95_us": {
+          "baseline": 20432.67,
+          "candidate": 1832.0,
+          "factor": 11.153204148471614
+        }
+      },
+      "search": {
+        "p50_us": {
+          "baseline": 11414.04,
+          "candidate": 282.29,
+          "factor": 40.433738354174785
+        },
+        "p95_us": {
+          "baseline": 13925.5,
+          "candidate": 4259.25,
+          "factor": 3.2694723249398367
+        }
+      },
+      "recall": {
+        "p50_us": {
+          "baseline": 11316.62,
+          "candidate": 300.5,
+          "factor": 37.65930116472546
+        },
+        "p95_us": {
+          "baseline": 13188.71,
+          "candidate": 3456.08,
+          "factor": 3.8160893266359572
+        }
+      },
+      "import50": {
+        "p50_us": {
+          "baseline": 262848.75,
+          "candidate": 7783.54,
+          "factor": 33.76982067285579
+        },
+        "p95_us": {
+          "baseline": 377630.25,
+          "candidate": 12687.5,
+          "factor": 29.763960591133007
+        }
+      },
+      "tagged": {
+        "p50_us": {
+          "baseline": 1105.13,
+          "candidate": 147.12,
+          "factor": 7.511759108210985
+        },
+        "p95_us": {
+          "baseline": 1847.83,
+          "candidate": 2661.37,
+          "factor": 0.6943153338318234
+        }
+      },
+      "rare": {
+        "p50_us": {
+          "baseline": 89.75,
+          "candidate": 86.58,
+          "factor": 1.0366135366135367
+        },
+        "p95_us": {
+          "baseline": 141.37,
+          "candidate": 1271.04,
+          "factor": 0.11122387965760323
+        }
+      },
+      "get": {
+        "p50_us": {
+          "baseline": 81.04,
+          "candidate": 80.46,
+          "factor": 1.007208550832712
+        },
+        "p95_us": {
+          "baseline": 101.37,
+          "candidate": 1524.08,
+          "factor": 0.06651225657445804
+        }
+      },
+      "small_list": {
+        "p50_us": {
+          "baseline": 19471.83,
+          "candidate": 67.54,
+          "factor": 288.3007106899615
+        },
+        "p95_us": {
+          "baseline": 26489.79,
+          "candidate": 356.17,
+          "factor": 74.37400679450823
+        }
+      },
+      "calls_per_import": {
+        "baseline": 50,
+        "candidate": 1,
+        "factor": 50.0
+      },
+      "burst_requests": 3840,
+      "ok_1s": {
+        "baseline": 330,
+        "candidate": 3840,
+        "factor": 11.636363636363637
+      },
+      "binary_sha256": [
+        "f10e11c050142b40d6e477cf76ffc6798c47cb352284557c985ec3ebda7f0ffc",
+        "76d77ae5b6ebcc9a04372a36ec9cc9f95cbc7d02e34bd74955e1fe789dcd121a"
+      ],
+      "digests": {
+        "list": {
+          "sha256": "eea5247a01c990d56f3de0bf4c39df16fdf57ccb4d25fb4c516e89568b13036d",
+          "warmup_sha256": "5c3f10713f38d03d14c93f10e32266cc3a6f7569296ab1ec615cd35fbfe522fd"
+        },
+        "search": {
+          "sha256": "175c49f2cd6fb743e90a3afbe5781c047fd761d1a74a651322a30c46d881df9c",
+          "warmup_sha256": "2704d706a95641e1975ad2c168e33c58493a47fc20250cd5f75d0558de59839d"
+        },
+        "recall": {
+          "sha256": "c777e963dde339fb7f7e7f8489a3d482ff00c8500b5b065af56b7e269a297f6c",
+          "warmup_sha256": "2a8a5a0f1821b518b48806ccad3eccbda1a6a6d297a5a48a71f10ffd4a79122b"
+        },
+        "import50": {
+          "sha256": "1fb2df794318324e01277e72401d458b7999494a821c12ebb3d0bb0fffc29d8a",
+          "warmup_sha256": "fd1455ca32a81473adcf0f86d2bf5f12762a0afa5c89c21f3b1d4ece39cd5ee7"
+        },
+        "tagged": {
+          "sha256": "6d4a4f1877071d239c9cba05946dfd84a161ed68b1ffa3e11d16626061809123",
+          "warmup_sha256": "93c3f77c411eb6a32f2f0354b31149723b659dbbdb3e77aa1cc27e307b226b3c"
+        },
+        "rare": {
+          "sha256": "0291f90586bc93ff5b99f86c3c44388de33c303b3a0e2150cbd7fba34e35ac1d",
+          "warmup_sha256": "a6b5441243ad5b54500db7d3149929526b63ea9f3e152d35f748b4ae35a9741e"
+        },
+        "get": {
+          "sha256": "fa9ac98ecccc0f7ff647619ef12435f1c2c78c9f36197e1eb5685197a1e62ca7",
+          "warmup_sha256": "e7d2cb341d509837c619c404ef537c72a8951893f4ccd04ec83b9ea3ed63e8c8"
+        },
+        "small_list": {
+          "sha256": "9f76fe7f141733f0bb096391b96c007062d6a670e8639a87731324a784c7faad",
+          "warmup_sha256": "fa88649d5ec52be997d0a22cfa17c5b335cb788a6525db281ab9205db707a618"
+        }
+      },
+      "warmup_us": {
+        "list": [
+          [
+            6920.12,
+            5606.67,
+            7479.92,
+            5361.79
+          ],
+          [
+            3653.5,
+            1883.79,
+            6388.54,
+            2832.04
+          ]
+        ],
+        "search": [
+          [
+            13370.46,
+            12440.12,
+            14859.83,
+            11465.29
+          ],
+          [
+            1369.08,
+            1068.67,
+            4770.75,
+            1351.29
+          ]
+        ],
+        "recall": [
+          [
+            11212.96,
+            12025.71,
+            12672.25,
+            10724.92
+          ],
+          [
+            537.75,
+            695.67,
+            3770.71,
+            656.75
+          ]
+        ],
+        "import50": [
+          [
+            206388.71,
+            276227.04,
+            272362.79,
+            355061.33
+          ],
+          [
+            8368.46,
+            9767.38,
+            14147.04,
+            7925.79
+          ]
+        ],
+        "tagged": [
+          [
+            1464.67,
+            1340.29,
+            1572.67,
+            1503.5
+          ],
+          [
+            487.67,
+            682.12,
+            2620.42,
+            446.67
+          ]
+        ],
+        "rare": [
+          [
+            121.92,
+            142.5,
+            182.87,
+            112.42
+          ],
+          [
+            92.71,
+            97.46,
+            442.21,
+            103.54
+          ]
+        ],
+        "get": [
+          [
+            94.75,
+            115.0,
+            86.04,
+            89.33
+          ],
+          [
+            91.79,
+            88.25,
+            1031.71,
+            85.92
+          ]
+        ],
+        "small_list": [
+          [
+            19286.21,
+            26905.58,
+            20691.33,
+            19539.92
+          ],
+          [
+            192.92,
+            186.79,
+            579.25,
+            183.42
+          ]
+        ]
+      },
+      "status": [
+        {
+          "ok": 330,
+          "overloaded": 3510,
+          "p95_success_ms": 68.32,
+          "slowest_success_ms": 82.93
+        },
+        {
+          "ok": 3840,
+          "overloaded": 0,
+          "p95_success_ms": 38.56,
+          "slowest_success_ms": 51.01
+        }
+      ],
+      "min_required_factor": 11.636363636363637
+    }
+  },
+  "keyword": {
+    "pooled": {
+      "mode": "pooled",
+      "n": 100000,
+      "plan_sha256": "630342a3d01f4c408ce4c475f5a7a12e8b162faca16e8c4d40787c3cfd662909",
+      "records_sha256": "7e1321b893564518f32539edf2155e8e945174afd7d6e0dc3647040b9fbbcab9",
+      "passes": [
+        {
+          "samples_per_build": 1000,
+          "p50_us": {
+            "baseline": 8578.332999999999,
+            "candidate": 363.52099999999996,
+            "factor": 23.597902184468023
+          },
+          "p95_us": {
+            "baseline": 16050.583,
+            "candidate": 854.583,
+            "factor": 18.781771928531228
+          }
+        },
+        {
+          "samples_per_build": 1000,
+          "p50_us": {
+            "baseline": 7213.5419999999995,
+            "candidate": 303.25,
+            "factor": 23.78744270403957
+          },
+          "p95_us": {
+            "baseline": 13339.542,
+            "candidate": 780.167,
+            "factor": 17.098316129751705
+          }
+        }
+      ]
+    },
+    "individual": {
+      "mode": "individual",
+      "n": 246750,
+      "input_sha256": "4bf2cc84b92e1efd11fe951586770104f55d91417c53e47e99771211d0695024",
+      "records_sha256": "19cc2fcddbaa0d1ca4eaae5d470393fdbb66d1baa5e4357ebe2e8afadb27af8a",
+      "passes": [
+        {
+          "samples_per_build": 500,
+          "p50_us": {
+            "baseline": 156.4795,
+            "candidate": 133.41649999999998,
+            "factor": 1.1728646756585581
+          },
+          "p95_us": {
+            "baseline": 232.125,
+            "candidate": 212.167,
+            "factor": 1.0940674091635363
+          }
+        }
+      ]
+    }
+  },
+  "onnx": {
+    "empty": {
+      "sha256": "fba21dd47046fb2642cbe6e6f38a68cec466c20722969262c2f7199ac1d31010",
+      "warmup_sha256": "917839110fc1842dac193c078c0c3354eb4dcf0797f13f2311137c6c03add92e",
+      "samples_per_build": 40,
+      "p50_us": {
+        "baseline": 18493.25,
+        "candidate": 71.25,
+        "factor": 259.5543859649123
+      },
+      "p95_us": {
+        "baseline": 22781.87,
+        "candidate": 155.46,
+        "factor": 146.54489900939146
+      }
+    },
+    "populated": {
+      "sha256": "477843b955c3f5bfe945295297e50ad4ab00e2961e3691545ab875bf6c3d9cab",
+      "warmup_sha256": "d0520b9a77a25e73830f7efd787cdd2869831c7762156552dcd90f62fd4f39b2",
+      "samples_per_build": 40,
+      "p50_us": {
+        "baseline": 26828.37,
+        "candidate": 25845.04,
+        "factor": 1.0380471456031795
+      },
+      "p95_us": {
+        "baseline": 35103.17,
+        "candidate": 29346.12,
+        "factor": 1.1961775526032061
+      }
+    }
+  },
+  "mutations": [
+    {
+      "seed": 41819,
+      "rows": 12500,
+      "edits": 7140,
+      "stages": [
+        {
+          "phase": 0,
+          "queries": 400,
+          "hits": 6489,
+          "ordered_sha256": "08d3443da344cfd44663a60c87f90232d82c1c0c17b8da87ad70af2e307b2091"
+        },
+        {
+          "phase": 1,
+          "queries": 400,
+          "hits": 6460,
+          "ordered_sha256": "0f5fd3fb560dbce7bd6dc847ecbbfb3df8c0374ebf331daee617b2e03f731d37"
+        },
+        {
+          "phase": 2,
+          "queries": 400,
+          "hits": 5804,
+          "ordered_sha256": "1254d3083967df42c2019724bb5122c3596058d978cd5812e3f809fd975caf4b"
+        },
+        {
+          "phase": 3,
+          "queries": 400,
+          "hits": 6579,
+          "ordered_sha256": "07ae4d5ab4dbda2aa66fa513cf11b00bf58c808df1122a86d228dab239b4c94b"
+        },
+        {
+          "phase": 4,
+          "queries": 400,
+          "hits": 6881,
+          "ordered_sha256": "cbfa3591f4068e3b7cf6e01dc2067122c6e395f4816e5b1bec3d86a6b68718a3"
+        }
+      ]
+    },
+    {
+      "seed": 99977,
+      "rows": 12500,
+      "edits": 7140,
+      "stages": [
+        {
+          "phase": 0,
+          "queries": 400,
+          "hits": 6251,
+          "ordered_sha256": "b7eb2511bd7c58b44fa3293b3381361934b7a5dcc36ea343f78a0cc5f574fa71"
+        },
+        {
+          "phase": 1,
+          "queries": 400,
+          "hits": 5687,
+          "ordered_sha256": "5e48de4694cac669a144112586bc841b7b9266c6e26fc1677f2933ab6c8a7706"
+        },
+        {
+          "phase": 2,
+          "queries": 400,
+          "hits": 5572,
+          "ordered_sha256": "cfba509c37290316cf3ccdcda63e027a4539198fd33e1e5e6b3b37310fe5837a"
+        },
+        {
+          "phase": 3,
+          "queries": 400,
+          "hits": 5724,
+          "ordered_sha256": "33269d8587c81f5ed805d9b79641d9c2fbad16da224204a29138cd8041538185"
+        },
+        {
+          "phase": 4,
+          "queries": 400,
+          "hits": 5985,
+          "ordered_sha256": "6a361745c9e3be8b0cadaa711e538e8a6563f002a6a4dd05b4f9b46964a24827"
+        }
+      ]
+    }
+  ],
+  "checks": {
+    "rust": {
+      "shared": {
+        "passed": 340,
+        "failed": 0,
+        "ignored": 19
+      },
+      "shared-minimal": {
+        "passed": 66,
+        "failed": 0,
+        "ignored": 2
+      },
+      "cpu-encoder": {
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      "cpu-context": {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      "fixture-build": {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      "fixture-mapped": {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      "fixture-wal": {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      "vectors-dense": {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      "vectors-sq8": {
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    "python": {
+      "passed": 33,
+      "skipped": 2
+    },
+    "node": {
+      "pass": 9,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0
+    },
+    "types": "TypeScript 5.9.3 --strict",
+    "clippy": "workspace all targets all features -D warnings",
+    "vector_fixture": {
+      "rows": 100000,
+      "dimensions": 1024,
+      "mapped_and_wal_same_top10": true,
+      "fp32_and_sq8_same_top16_for_control_query": true
+    },
+    "abrupt_exit": {
+      "acknowledged": 128,
+      "full_without_ack": 9,
+      "empty_without_ack": 3,
+      "overloaded_response_ms": 253.46,
+      "overloaded_status": 503,
+      "writes_after_rejection": 0
+    }
+  },
+  "short": {
+    "mixed": {
+      "get": {
+        "samples_per_build": 8192,
+        "p50_us": {
+          "baseline": 62.58,
+          "candidate": 61.96,
+          "factor": 1.0100064557779211
+        },
+        "p95_us": {
+          "baseline": 85.67,
+          "candidate": 83.0,
+          "factor": 1.0321686746987953
+        },
+        "sha256": "7f608a6518f9ab616595fea3b1deb106ad5f095f0e8f0251bf414d4eaa66e93a"
+      },
+      "rare": {
+        "samples_per_build": 8192,
+        "p50_us": {
+          "baseline": 63.75,
+          "candidate": 61.5,
+          "factor": 1.0365853658536586
+        },
+        "p95_us": {
+          "baseline": 73.96,
+          "candidate": 69.25,
+          "factor": 1.0680144404332128
+        },
+        "sha256": "0d48310d7ec74d33dccd874243becb9faaee91686dc23d84aa19eb2974b29281"
+      }
+    },
+    "tail": {
+      "get": {
+        "samples_per_build": 8192,
+        "p50_us": {
+          "baseline": 60.75,
+          "candidate": 52.13,
+          "factor": 1.165355841166315
+        },
+        "p95_us": {
+          "baseline": 91.71,
+          "candidate": 96.33,
+          "factor": 0.952039862971037
+        },
+        "sha256": "7f608a6518f9ab616595fea3b1deb106ad5f095f0e8f0251bf414d4eaa66e93a"
+      },
+      "rare": {
+        "samples_per_build": 8192,
+        "p50_us": {
+          "baseline": 61.96,
+          "candidate": 58.29,
+          "factor": 1.0629610567850403
+        },
+        "p95_us": {
+          "baseline": 70.5,
+          "candidate": 71.37,
+          "factor": 0.9878100042034468
+        },
+        "sha256": "0d48310d7ec74d33dccd874243becb9faaee91686dc23d84aa19eb2974b29281"
+      }
+    },
+    "sealed": {
+      "get": {
+        "samples_per_build": 8192,
+        "p50_us": {
+          "baseline": 63.12,
+          "candidate": 61.92,
+          "factor": 1.0193798449612403
+        },
+        "p95_us": {
+          "baseline": 84.58,
+          "candidate": 84.08,
+          "factor": 1.0059467174119885
+        },
+        "sha256": "7f608a6518f9ab616595fea3b1deb106ad5f095f0e8f0251bf414d4eaa66e93a"
+      },
+      "rare": {
+        "samples_per_build": 8192,
+        "p50_us": {
+          "baseline": 64.33,
+          "candidate": 61.46,
+          "factor": 1.0466970387243735
+        },
+        "p95_us": {
+          "baseline": 71.62,
+          "candidate": 67.92,
+          "factor": 1.0544758539458186
+        },
+        "sha256": "0d48310d7ec74d33dccd874243becb9faaee91686dc23d84aa19eb2974b29281"
+      }
+    }
+  },
+  "paired": {
+    "hashes": [
+      "50e331587f3b8eaefd0852f13ae1f948efa65483bea0ef15e52f3d0fcd7d9d4f",
+      "d73b7b96cc3786dc1abdbf5fd7933b873fb93f2955a130e9761706dd82677ee4",
+      "a502e14d3dd47cd1e28aaeb571d63b6bf980c38c327594615294c0d98b6ecf69",
+      "038bf2aac3fdc22dc9be5151031d89b7723c897e69f4a29d66251cc887c3c11d"
+    ],
+    "list": {
+      "samples_per_build": 1536,
+      "p50_us": {
+        "baseline": 10642.167,
+        "candidate": 190.833,
+        "factor": 55.76691138325132
+      },
+      "p95_us": {
+        "baseline": 19498.5,
+        "candidate": 267.333,
+        "factor": 72.9371233629967
+      }
+    },
+    "search": {
+      "samples_per_build": 1536,
+      "p50_us": {
+        "baseline": 10568.417,
+        "candidate": 537.625,
+        "factor": 19.657599627993488
+      },
+      "p95_us": {
+        "baseline": 12055.917,
+        "candidate": 765.667,
+        "factor": 15.745640075907671
+      }
+    },
+    "tagged": {
+      "samples_per_build": 1536,
+      "p50_us": {
+        "baseline": 1194.25,
+        "candidate": 182.875,
+        "factor": 6.530416951469583
+      },
+      "p95_us": {
+        "baseline": 1379.084,
+        "candidate": 274.792,
+        "factor": 5.018646831057674
+      }
+    },
+    "recall": {
+      "samples_per_build": 1536,
+      "p50_us": {
+        "baseline": 10368.75,
+        "candidate": 519.0,
+        "factor": 19.978323699421967
+      },
+      "p95_us": {
+        "baseline": 12029.042,
+        "candidate": 803.084,
+        "factor": 14.978560150619362
+      }
+    },
+    "get": {
+      "samples_per_build": 1536,
+      "p50_us": {
+        "baseline": 101.625,
+        "candidate": 99.5,
+        "factor": 1.021356783919598
+      },
+      "p95_us": {
+        "baseline": 145.584,
+        "candidate": 144.417,
+        "factor": 1.0080807661147926
+      }
+    },
+    "rare": {
+      "samples_per_build": 1536,
+      "p50_us": {
+        "baseline": 93.084,
+        "candidate": 90.417,
+        "factor": 1.0294966654500812
+      },
+      "p95_us": {
+        "baseline": 123.792,
+        "candidate": 122.292,
+        "factor": 1.0122657246590128
+      }
+    }
+  },
+  "native_control": {
+    "mixed": {
+      "baseline": {
+        "open_ms": 288.35,
+        "peak_footprint_mib": 422.52424,
+        "instructions": 13074386619.0,
+        "keys_1_us": 0.4954,
+        "keys_64_us": 0.75495,
+        "keys_10000_us": 1.0048
+      },
+      "candidate": {
+        "open_ms": 290.315,
+        "peak_footprint_mib": 333.65699,
+        "instructions": 11562603176.0,
+        "keys_1_us": 0.3525,
+        "keys_64_us": 0.4705,
+        "keys_10000_us": 0.5696
+      }
+    },
+    "tail": {
+      "baseline": {
+        "open_ms": 666.375,
+        "peak_footprint_mib": 646.4775,
+        "instructions": 15324364381.0,
+        "keys_1_us": 0.2055,
+        "keys_64_us": 0.2605,
+        "keys_10000_us": 0.5266
+      },
+      "candidate": {
+        "open_ms": 687.415,
+        "peak_footprint_mib": 547.01649,
+        "instructions": 15301334637.0,
+        "keys_1_us": 0.20995,
+        "keys_64_us": 0.24105,
+        "keys_10000_us": 0.3226
+      }
+    },
+    "sealed": {
+      "baseline": {
+        "open_ms": 191.655,
+        "peak_footprint_mib": 368.37574,
+        "instructions": 12031654856.0,
+        "keys_1_us": 0.50125,
+        "keys_64_us": 0.8786,
+        "keys_10000_us": 1.10435
+      },
+      "candidate": {
+        "open_ms": 161.25,
+        "peak_footprint_mib": 281.93037,
+        "instructions": 10166928569.0,
+        "keys_1_us": 0.3553,
+        "keys_64_us": 0.517,
+        "keys_10000_us": 0.5653
+      }
+    }
+  }
+}

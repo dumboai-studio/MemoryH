@@ -1,6 +1,6 @@
 //! Opportunistic group commit. The first waiting caller writes on behalf of
 //! its peers. A lone caller never waits for a timer or a background thread.
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use super::format::encode_batch_with_storage;
@@ -333,19 +333,21 @@ impl SharedStore {
         };
         // Retrieval keys encode namespace and session coordinates. Use the
         // original keys for paging and the live index for visibility and scope.
-        let mut page = BTreeSet::new();
-        let mut more = false;
-        for (key, id) in heads.candidates() {
-            if key <= after || !retrieval.matches_filter(id, filter) {
-                continue;
-            }
-            page.insert((key, id));
-            if page.len() > limit {
-                page.pop_last();
-                more = true;
-            }
+        if after.is_empty()
+            && let Some(ids) = retrieval.small_listing(filter, limit)
+        {
+            let mut rows = self.recalled_records(&ids)?;
+            rows.sort_unstable_by(|a, b| a.memory.key.cmp(&b.memory.key));
+            return Ok((rows, false));
         }
-        let ids: Vec<_> = page.into_iter().map(|(_, id)| id.to_owned()).collect();
+        if !retrieval.has_matches(filter) {
+            return Ok((Vec::new(), false));
+        }
+        let mut visible = heads
+            .candidates_after(after)
+            .filter_map(|(_, id)| retrieval.matches_filter(id, filter).then_some(id));
+        let ids: Vec<_> = visible.by_ref().take(limit).map(str::to_owned).collect();
+        let more = visible.next().is_some();
         Ok((self.recalled_records(&ids)?, more))
     }
 
@@ -523,11 +525,7 @@ impl Layout<'_> {
         };
         let record = heads
             .get(key)
-            .map(|id| {
-                self.shared
-                    .reader
-                    .load(id, locations.get(id).expect("indexed head"))
-            })
+            .map(|id| self.shared.reader.load_known(id, &locations))
             .transpose()?;
         Ok((revision, record))
     }
@@ -562,12 +560,13 @@ impl Layout<'_> {
         let mut records = vec![None; ids.len()];
         let mut misses = Vec::new();
         for (i, id) in ids.iter().enumerate() {
-            let at = locations
-                .get(id)
-                .ok_or_else(|| Error::Corrupt(format!("missing recalled record {id}")))?;
-            if let Some(record) = reader.cache.shard(id).lock().unwrap().get(id) {
+            let cached = reader.cache.shard(id).lock().unwrap().get(id);
+            if let Some(record) = cached {
                 records[i] = Some(record);
             } else {
+                let at = locations
+                    .get(id)
+                    .ok_or_else(|| Error::Corrupt(format!("missing recalled record {id}")))?;
                 misses.push((i, at));
             }
         }

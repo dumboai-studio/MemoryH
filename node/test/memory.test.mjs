@@ -173,3 +173,30 @@ test('remember reuses the matching active key without creating an alias', async 
     await db.close()
   }
 })
+
+test('apply commits one ordered batch and stale edits leave no prefix', async t => {
+  const db = await MemoryH.open(await directory(t), { namespace: 'team' })
+  try {
+    const { revision, results } = await db.apply({ mutations: [
+      { op: 'put', key: 'prefs.editor', id: 'vim', body: 'vim', tags: ['ui'] },
+      { op: 'replace', key: 'prefs.editor', expected_id: 'vim', body: 'nano' },
+      { op: 'put', key: 'scratch', id: 'temporary', body: 'discard' },
+      { op: 'retract', key: 'scratch', expected_id: 'temporary' }
+    ] })
+    assert.deepEqual(results.map(r => r.revision), [revision, revision, revision, revision])
+    assert.equal(results[1].supersedes, 'vim')
+    assert.equal(results[3].retracted_id, 'temporary')
+    await assert.rejects(db.apply({ mutations: [
+      { op: 'put', key: 'uncommitted', body: 'skipped' },
+      { op: 'retract', key: 'prefs.editor', expected_id: 'vim' }
+    ] }), /conflict/)
+    const { records } = await db.listMemories()
+    assert.deepEqual(records.map(r => r.key), ['prefs.editor'])
+    assert.deepEqual(records[0].meta.tags, ['ui', 'preference'])
+    assert.equal(records[0].id, results[1].id)
+    assert.deepEqual((await db.listMemories({ tags: ['ui', 'preference'] })).records, records)
+    assert.deepEqual((await db.listMemories({ tags: ['ui', 'missing'] })).records, [])
+  } finally {
+    await db.close()
+  }
+})

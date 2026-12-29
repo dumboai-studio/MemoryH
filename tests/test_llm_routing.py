@@ -10,6 +10,13 @@ from unittest.mock import patch
 from scripts.llm_routing import needs_bundled_splitter, routing_manifest
 
 
+# Callback-based tests need only the two pinned tokenizers. The native
+# integration can use either a full GGML installation or the ONNX CPU stack.
+GGML = os.environ.get("MEMORYH_TEST_GGML_DIR")
+TOKENIZERS = os.environ.get("MEMORYH_TEST_TOKENIZERS_DIR") or GGML
+ONNX = os.environ.get("MEMORYH_TEST_ONNX_DIR")
+
+
 class GenerationRoutingTest(unittest.TestCase):
     def test_reasoner_keeps_local_service_and_manifest_excludes_credentials(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -27,8 +34,7 @@ class GenerationRoutingTest(unittest.TestCase):
             self.assertFalse(needs_bundled_splitter())
             self.assertNotEqual(routing_manifest(), manifest)
 
-    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"),
-                         "requires the engine Python extension and local models")
+    @unittest.skipUnless(GGML or ONNX, "requires the engine Python extension and local models")
     def test_python_callbacks_with_native_retraction_and_as_of_search(self):
         from memoryh_store import MemoryEngine
 
@@ -46,14 +52,15 @@ class GenerationRoutingTest(unittest.TestCase):
             generated.set()
             return {key: [] for key in request["schema"]["properties"]}
 
-        ggml = os.environ["MEMORYH_TEST_GGML_DIR"]
         env = {k: v for k, v in os.environ.items() if not k.startswith("MEMORYH_")}
-        env.update(MEMORYH_ENCODER_MPS_DIR=ggml, MEMORYH_YUANBAO_MPS_DIR=ggml,
-                   MEMORYH_ENCODER_INSTANCES="1")
+        if GGML:
+            env.update(MEMORYH_ENCODER_MPS_DIR=GGML, MEMORYH_YUANBAO_MPS_DIR=GGML,
+                       MEMORYH_ENCODER_INSTANCES="1")
+        models = root / "memoryh-models" if GGML else Path(ONNX)
+        runtime = env.get("ONNX_RUNTIME_LIB", root / "ort-cpu/build/Release/libonnxruntime.1.32.0.dylib")
         with tempfile.TemporaryDirectory() as path, patch.dict(os.environ, env, clear=True):
-            store = MemoryEngine(path, root / "memoryh-models/qwen", root / "memoryh-models/yuanbao",
-                              root / "ort-cpu/build/Release/libonnxruntime.1.32.0.dylib",
-                              callbacks={"plan": ("remote_api", plan), "distill": ("remote_api", distill)})
+            store = MemoryEngine(path, models / "qwen", models / ("yuanbao" if GGML else "reranker"),
+                                 runtime, callbacks={"plan": ("remote_api", plan), "distill": ("remote_api", distill)})
             try:
                 store.apply([("a", "D0:1", "2025-01-01", "user: My favorite drink was tea.", None),
                              ("b", "D1:1", "2025-08-01", "user: My favorite drink is coffee.", None)])
@@ -152,6 +159,23 @@ class HostInferenceTest(unittest.TestCase):
                                  [(saved["id"], "preference", "needle")])
                 self.assertEqual(engine.recall("needle", namespace="work", include_preferences=False)["count"], 0)
                 self.assertEqual(engine.list_memories(namespace="work")["records"][0]["id"], saved["id"])
+                batch = engine.apply_mutations([
+                    {"op": "put", "id": "p1", "key": "color", "body": "blue", "tags": ["ui"],
+                     "namespace": "work"},
+                    {"op": "replace", "key": "color", "body": "green", "expected_id": "p1"},
+                    {"op": "retract", "key": key, "expected_id": saved["id"]},
+                ])
+                self.assertEqual([r["revision"] for r in batch["results"]], [batch["revision"]] * 3)
+                self.assertEqual(batch["results"][2]["retracted_id"], saved["id"])
+                with self.assertRaisesRegex(ValueError, "conflict"):
+                    engine.apply_mutations([
+                        {"op": "put", "key": "partial", "body": "must not commit"},
+                        {"op": "retract", "key": "color", "expected_id": "p1"},
+                    ])
+                self.assertFalse(engine.history("partial"))
+                page = engine.list_memories(namespace="work", tags=["ui"])
+                self.assertEqual([row["body"] for row in page["records"]], ["green"])
+                self.assertEqual(engine.list_memories(namespace="work", tags=["preference"])["records"], [])
                 with self.assertRaisesRegex(ValueError, "namespce"):
                     engine.remember(key, "bad", namespce="work")
             finally:
@@ -402,11 +426,11 @@ class HostInferenceTest(unittest.TestCase):
                 open_engine(callbacks, embedding_space="basis-b")
             self.assertFalse((db / "MEMORYH_EMBED_SPACE_basis-b").exists())
 
-    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension and tokenizers")
+    @unittest.skipUnless(TOKENIZERS, "requires the Python extension and tokenizers")
     def test_engine_search_options_validate_and_scope_both_result_formats(self):
         from memoryh_store import MemoryEngine
 
-        assets = Path(os.environ["MEMORYH_TEST_GGML_DIR"])
+        assets = Path(TOKENIZERS)
         stamp = 1735689600000
         rows = [("match", "work", ["a", "b"], stamp), ("private", "private", ["a", "b"], stamp),
                 ("missing", "work", ["a"], stamp), ("later", "work", ["a", "b"], stamp + 1)]
@@ -444,11 +468,11 @@ class HostInferenceTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 engine.search("needle", question_date="invalid")
 
-    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension and tokenizers")
+    @unittest.skipUnless(TOKENIZERS, "requires the Python extension and tokenizers")
     def test_engine_compacts_existing_vectors_and_reopens_with_compact_writes(self):
         from memoryh_store import MemoryEngine, Store
 
-        assets = Path(os.environ["MEMORYH_TEST_GGML_DIR"])
+        assets = Path(TOKENIZERS)
         callbacks = self.needle_callbacks()
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MEMORYH_DERIVED_VIEWS": "0"}):
             def open_engine(**kwargs):
@@ -487,11 +511,11 @@ class HostInferenceTest(unittest.TestCase):
             finally:
                 engine.close()
 
-    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension and tokenizers")
+    @unittest.skipUnless(TOKENIZERS, "requires the Python extension and tokenizers")
     def test_host_inference_with_only_tokenizers(self):
         from memoryh_store import FP16_MARKER, MemoryEngine
 
-        assets = Path(os.environ["MEMORYH_TEST_GGML_DIR"])
+        assets = Path(TOKENIZERS)
         observed = set()
 
         def embed(request):

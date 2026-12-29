@@ -16,7 +16,7 @@ bash scripts/build-mlx.sh target/mlx-native/mlx "$out/lib"
 file="$out/lib/libmemoryh-mlx-ffi.dylib"
 strip -x "$file"
 codesign --force --sign - "$file"
-lipo -verify_arch arm64 "$file"
+lipo "$file" -verify_arch arm64
 cp scripts/{prepare-mlx.sh,fetch-models.sh,model-weights.sha256} "$out/scripts/"
 {
   printf '\n--- %s ---\n' target/mlx-native/LICENSE

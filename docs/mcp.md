@@ -24,12 +24,12 @@
 
 | 模式 | 编译命令 | 适用场景与行为 |
 | --- | --- | --- |
-| **Store 模式（默认，免模型）** | `cargo build --release --locked -p memoryh-server` | 毫秒级启动，提供 MVCC 存储、命名空间/标签过滤与实体继承 BM25 检索，在可写目录中暴露全部 9 个工具。 |
+| **Store 模式（默认，免模型）** | `cargo build --release --locked -p memoryh-server` | 毫秒级启动，提供 MVCC 存储、命名空间/标签过滤与实体继承 BM25 检索，在可写目录中暴露全部 11 个工具。 |
 | **MemoryEngine 模式（全链路语义）** | `cargo build --release --locked -p memoryh-server --features engine` | 传入本地模型路径后启用稠密语义召回、证据窗重排、时间过滤（`question_date` / `as_of_ms`）与 4K 逐字 `DeliveryBlock`。 |
 
 ### Store 模式打开已有 Engine 目录
 
-只要目标目录已绑定向量模型或包含已有向量，Store 模式会以**只读**方式打开该目录，仅暴露 `memory_get`、`memory_audit`、`memory_search` 和 `memory_recall`（关键词检索），避免免模型写入破坏既有向量空间。可通过 `memory_audit()` 返回的 `read_only` 字段确认当前状态。
+只要目标目录已绑定向量模型或包含已有向量，Store 模式会以**只读**方式打开该目录，仅暴露 `memory_get`、`memory_list`、`memory_audit`、`memory_search` 和 `memory_recall`（关键词检索），避免免模型写入破坏既有向量空间。可通过 `memory_audit()` 返回的 `read_only` 字段确认当前状态。
 
 如需对已有 Engine 目录执行语义写入，请使用 `-p memoryh-server --features engine` 构建，并同时传入原模型对应的 `--encoder-dir` 与 `--reranker-dir`（仅传其一会阻止启动）。若早期写入已经缺失向量，请使用[重建工具](../examples/reindex.rs)按原始事务顺序重新编码到新目录，详见[跨后端 / 跨精度无损重编码迁移](deployment-and-routing.md#跨后端--跨精度无损重编码迁移)。
 
@@ -144,7 +144,7 @@ claude mcp add memoryh -- \
 - **监听与安全**：服务在前台运行，仅允许绑定回环地址，并校验请求 `Host` 与 `Origin`。未设置 `MEMORYH_MCP_TOKEN` 时，任何可访问该本机端口的进程均可调用可用工具；传入空令牌会直接拒绝启动。
 - **优雅退出**：收到 `Ctrl+C` 或 `SIGTERM` 后停止接收新连接，最多等待 3 秒发送剩余 HTTP 响应，随后关闭停滞连接，但始终等待已启动的存储持久化操作完成。使用相同目录重启即可恢复。
 - **Streamable HTTP 语义**：遵循 [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) 无会话模式，仅接受 `POST /mcp`，每次发送单个 JSON-RPC 对象（请求体上限 `2 MiB`）。普通请求返回 JSON，通知返回空 `202`；不提供独立 SSE 推送流，`GET` 与 `DELETE` 返回 `405`。同时兼容 `server/discover` 与 `initialize` 握手。
-- **并发与超时**：最多允许 `16` 个在途请求（包含响应体等待写入套接字的阶段）；超限时返回 `HTTP 503` 与 `Retry-After` 响应头。响应写入连续 `15` 秒无进展会断开连接，模型推理耗时不计入写入超时。
+- **并发与超时**：同时最多处理 16 个请求，直到响应写入套接字才释放名额。通过请求头和鉴权检查的请求可在读取正文前排队，队列上限为 256 个请求，每个最多等 250 毫秒。队列已满或等待超时会返回 `HTTP 503` 和 `Retry-After: 1`。响应写入连续 `15` 秒无进展会断开连接，模型推理耗时不计入写入超时。
 
 ---
 
@@ -166,7 +166,7 @@ claude mcp add memoryh -- \
 
 ### 跨键去重
 
-`memory_remember` 默认在新建键之前检查同一有效命名空间的活跃原文。无需先调用搜索工具。已有键保持原来的版本检查和元数据继承规则。`memory_put`、`apply` 和批量导入仍可独立写入相同正文。
+`memory_remember` 默认在新建键之前检查同一有效命名空间的活跃原文。无需先调用搜索工具。已有键保持原来的版本检查和元数据继承规则。`memory_put`、`memory_apply` 和批量导入仍可独立写入相同正文。
 
 | 新键检查结果 | 返回值 | 调用方如何处理 |
 | --- | --- | --- |
@@ -194,7 +194,7 @@ Store 仅检查正文是否完全相同。Engine 还使用现有的向量模型�
 ## 6. 元数据、自动标签与 `memory_recall` 召回规则
 
 - **元数据继承与清除**：`memory_remember` 与 `memory_replace` 会沿用未提供的已有元数据；传入 `tags: []`、`entities: []` 或 `source: ""` 可显式清除自定义值。省略 `namespace` 时，`memory_replace` 沿用被更正版本的命名空间，而 `memory_remember` 使用服务默认值并拒绝覆盖其他命名空间中的活跃键。传入 `namespace: null` 可显式选择未命名空间。
-- **键名自动标签**：所有写入工具（`memory_put`、`memory_remember`、`memory_replace`）会自动为 `personal.preference.*` 和 `prefs.*` 添加并保留 `preference` 标签，为 `project.<slug>.*`（`<slug>` 为首个点分段）添加并保留 `project:<slug>` 标签。即使清空自定义标签，约定标签仍会保留；既有历史记录不会自动回填。
+- **键名自动标签**：所有写入工具（含 `memory_apply` 中的 `put` 和 `replace`）会自动为 `personal.preference.*` 和 `prefs.*` 添加并保留 `preference` 标签，为 `project.<slug>.*`（`<slug>` 为首个点分段）添加并保留 `project:<slug>` 标签。即使清空自定义标签，约定标签仍会保留；既有历史记录不会自动回填。
 - **独立记录与保留前缀**：设置 `standalone: true` 可保留 `session_id` / `turn_index` 用于审计，同时关闭实体继承与邻轮扩展。`__derived__/` 为派生视图保留前缀；如旧库包含此类键，可通过 `reindex --rename-reserved <PREFIX>` 显式迁移，详见[跨后端迁移说明](deployment-and-routing.md#跨后端--跨精度无损重编码迁移)。
 - **`memory_recall` 组合策略**：
   - 单次调用将排序命中与最多 2 条近期偏好、最多 2 条指定项目记录合并返回，优先保留首个查询命中并按 `key` 去重；每条记录通过 `reason` 区分 `query` 与 `background`（无直接命中时仍可能返回背景）。
@@ -212,10 +212,31 @@ Store 仅检查正文是否完全相同。Engine 还使用现有的向量模型�
 | `memory_put` | 仅创建新记忆（活跃键冲突则报错） | `key`、`body`，可选 `id`、`source`、`namespace`、`tags`、`session_id`、`turn_index`、`standalone`、`role`、`timestamp_ms`、`entities` |
 | `memory_replace` | 乐观并发原子更正，隐藏旧版本 | `key`、`expected_id`、`body` + 可选元数据 |
 | `memory_retract` | 撤回活跃记忆并保留审计历史 | `key`、`expected_id` |
+| `memory_apply` | 一次原子提交 1–128 项写入 | `mutations`，每项含 `op`（`put`、`replace` 或 `retract`）及该操作的参数 |
+| `memory_list` | 按逻辑键分页浏览活跃原文，无需调用模型 | 可选 `namespace`、`tags`、`after`、`limit`（1–100） |
 | `memory_search` | BM25（Store）或混合召回与证据块（Engine） | `query`，可选 `top_k`、`namespace`、`tags`；Engine 额外支持 `question_date`、`as_of_ms`、`hybrid` |
 | `memory_get` | 读取最新版、历史 `revision` 或不可变 `id` | `key`（+ 可选 `revision`）或 `id` |
 | `memory_audit` | 查看 `key` 的 MVCC 演进时间线或库状态 | 可选 `key`、`include_records` |
 | `memory_compact` | 将冷段 FP32 向量压缩为 `CompactSq8` 或归档退役段 | 可选 `compact_vectors`、`keep_recent_fp32`、`rotate_active`、`archive_keep_recent` |
+
+### 批量写入和分页浏览
+
+用一次 `memory_apply` 导入、修订或撤回一组相关记录。各项按输入顺序执行，共享一次提交和一个 `revision`。任何一项参数错误或版本冲突都会阻止整批提交。返回的 `results` 与输入逐项对应，每项格式与单独调用相同。需要在批内再次修改同一个键时，先指定新版本的 `id`，再把它作为下一项的 `expected_id`。
+
+```json
+{"name":"memory_apply","arguments":{"mutations":[
+  {"op":"put","key":"plan.time","body":"周五上线","tags":["release"]},
+  {"op":"put","key":"plan.owner","body":"发布负责人是林青","tags":["release"]}
+]}}
+```
+
+每批最多 128 项，整个 HTTP 请求体仍受 2 MiB 限制。批量操作沿用原始写入语义，允许不同键有相同正文，不支持 `request_id`。如果连接中断、提交结果未知，先用 `memory_get` 或 `memory_audit` 核对版本。需要跨键去重和幂等重试的单条事实请用 `memory_remember`。
+
+```json
+{"name":"memory_list","arguments":{"tags":["release"],"limit":20}}
+```
+
+每页从同一个已提交快照读取，按原始逻辑键升序排列。保留相同的命名空间和全部标签，把 `next_after` 作为下一次的 `after`，直到它为 `null`。默认每页 50 条。跨页时可能已有新提交，游标不锁住整个目录。指定 `namespace: null` 可选择未命名空间。
 
 ### 协议与权限边界
 

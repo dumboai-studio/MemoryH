@@ -422,3 +422,65 @@ fn simultaneous_and_delayed_http_retries_share_the_first_durable_result() {
         2
     );
 }
+
+#[test]
+fn raw_apply_is_atomic_across_rest_mcp_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path());
+    let path = "/memories/apply";
+    let import = json!({"mutations":[
+        {"op":"put","key":"a","body":"tea","id":"v1","tags":["drink"]},
+        {"op":"put","key":"b","body":"coffee","id":"v2","tags":["drink"]}
+    ]})
+    .to_string();
+    assert_eq!(s.request("POST", path, &s.addr, "", &import).0, 401);
+    let (status, raw) = s.request("POST", path, &s.addr, AUTH, &import);
+    assert_eq!(status, 200);
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        reply["results"][0]["revision"],
+        reply["results"][1]["revision"]
+    );
+    assert_eq!(s.request("POST", path, &s.addr, AUTH, &import).0, 409);
+    let bad =
+        json!({"mutations":[{"op":"retract","key":"b","expected_id":"v2","typo":1}]}).to_string();
+    let (status, err) = s.request("POST", path, &s.addr, AUTH, &bad);
+    assert_eq!(status, 400);
+    assert!(err.contains("mutations[0]") && err.contains("typo"));
+    let edits = json!({"mutations":[
+        {"op":"replace","key":"a","body":"water","expected_id":"v1"},
+        {"op":"retract","key":"b","expected_id":"v2"}
+    ]});
+    let mut stale = edits.clone();
+    stale["mutations"][1]["expected_id"] = json!("stale");
+    assert_eq!(s.tool("apply", stale)["isError"], true);
+    assert_eq!(
+        s.tool("get", json!({"key":"a"}))["structuredContent"]["record"]["id"],
+        "v1"
+    );
+    assert_eq!(s.tool("apply", edits)["structuredContent"]["revision"], 2);
+    drop(s);
+    let s = start(dir.path());
+    let page = s.tool("list", json!({"tags":["drink"]}));
+    let (status, list) = s.request(
+        "POST",
+        "/memories/list",
+        &s.addr,
+        AUTH,
+        r#"{"tags":["drink"]}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&list).unwrap(),
+        page["structuredContent"]
+    );
+    let rows = page["structuredContent"]["records"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["body"], "water");
+    assert_eq!(rows[0]["revision"], 2);
+    assert_eq!(s.request("GET", "/memories/b", &s.addr, AUTH, "").0, 404);
+    assert_eq!(
+        s.request("GET", "/memories/b/history", &s.addr, AUTH, "").0,
+        200
+    );
+}

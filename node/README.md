@@ -71,15 +71,37 @@ Methods accept argument objects. Operations shared with MCP return the same stru
 | Method | Purpose |
 | --- | --- |
 | `remember`, `recall` | Save a durable fact and retrieve a bounded context with preferences and optional project history |
-| `search`, `listMemories` | Rank full records or browse active keys using `after` and `next_after` |
+| `search`, `listMemories` | Rank full records or browse active keys using `after` and `next_after`, filtered by namespace and all requested tags |
 | `graph`, `related` | [Graph Beta](#graph-beta) for read-only browsing of topics, entities and original versions in engine mode |
 | `get`, `audit` | Read by key, revision or ID, inspect version history or call `audit()` for store information |
 | `put`, `replace`, `retract` | Create with an optional caller-provided ID, update or retract using `expected_id` |
+| `apply` | Commit 1–128 raw writes in input order at a single revision |
 | `compact` | Run storage maintenance |
 
 For a new key, `remember` returns `duplicate` and the existing version when the body already exists in the same namespace. Engine mode may also return `similar_found`. Both report `written: false`. Review `candidates` before deciding whether to reuse or update a record. To confirm a distinct fact, repeat the same arguments with `confirm_distinct: result.confirmation_token`. A stale token cannot authorize a new write.
 
 Use a unique `request_id` for each save and reuse it only for identical retries. Check `active` on replay. Namespaces filter retrieval and listing. Keys and IDs are unique across the directory. Include the tenant or goal in keys and authorize direct reads and edits in the host application.
+
+### Import and browse records
+
+```js
+const { revision, results } = await db.apply({ mutations: [
+  { op: 'put', key: 'plan.date', body: 'Friday', tags: ['release'] },
+  { op: 'put', key: 'plan.owner', body: 'Lin', tags: ['release'] }
+] })
+let after = ''
+while (true) {
+  const page = await db.listMemories({ tags: ['release'], after, limit: 20 })
+  for (const record of page.records) console.log(record.key, record.body)
+  if (page.next_after === null) break
+  after = page.next_after
+}
+```
+
+Each `results` entry corresponds to the operation at the same position.
+A stale `expected_id`, duplicate key on create, or invalid operation aborts
+the entire batch. Raw writes allow identical bodies on different keys.
+Use `remember` for duplicate screening and `request_id` retries.
 
 ## Graph Beta
 
