@@ -55,6 +55,8 @@ claude mcp add memoryh -- memoryh-mcp --dir ~/.memoryh --namespace personal
 
 确保安装目录（默认 `~/.local/bin`）在 `PATH` 中。通过 [MCP 工具](docs/mcp.md#7-工具参考与模式边界)，Agent 可以写入、召回、更正记忆及回顾历史。
 
+从当前版本源码构建后，可用 `memory_apply` 将最多 128 项相关修改一次提交，用 `memory_list` 按命名空间和标签分页浏览原文，浏览时无需调用模型。[批量写入和翻页示例](docs/mcp.md#批量写入和分页浏览)
+
 多个 Agent 需要共享记忆时，可启动一个服务，并为客户端配置认证令牌：
 
 ```sh
@@ -163,6 +165,8 @@ memoryh = { git = "https://github.com/dumboai-studio/MemoryH.git" }
 | 500 个评测库的紧凑向量存储 | 较 FP32 小 74.6%，Recall@20 不变 |
 
 上述为仓库历史评测的实测结果，不是对所有负载的保证，也不代表每个发行版均已重测。问答分数包含指定作答与裁判模型；本地检索不等于整套评测离线完成。完整对照与复现方式见[评测明细](docs/benchmark-comparisons.zh-CN.md)和[评测复现指南](docs/benchmarks.md)。
+
+在 M4 上的[十万条记录回环服务测试](benchmarks/reports/agent-workload-20261229.md)中，混合段分页中位耗时从 18.87 毫秒降至 0.17 毫秒，高频词搜索从 11.93 毫秒降至 0.28 毫秒。报告另列 P95、并发、批量导入和短请求对照。
 
 ## 系统架构
 

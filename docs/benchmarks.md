@@ -4,6 +4,8 @@
 
 ---
 
+[十万条记录的服务对照报告](../benchmarks/reports/agent-workload-20261229.md)记录了分页、关键词查询、MCP 召回、批写和突发并发结果。[复现步骤](../benchmarks/suites/storage/README.md)包括混合段、活动段、封段、真实问题回放和本地 ONNX 空范围对照。真实问题回放只核对原文与排序，不产生新的问答准确率。
+
 ## 目录
 
 - [1. LongMemEval-S 端到端评测（95.2%）](#1-longmemeval-s-端到端评测)

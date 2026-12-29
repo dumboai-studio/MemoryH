@@ -89,12 +89,13 @@ const { revision, results } = await db.apply({ mutations: [
   { op: 'put', key: 'plan.date', body: 'Friday', tags: ['release'] },
   { op: 'put', key: 'plan.owner', body: 'Lin', tags: ['release'] }
 ] })
-let after
-do {
+let after = ''
+while (true) {
   const page = await db.listMemories({ tags: ['release'], after, limit: 20 })
   for (const record of page.records) console.log(record.key, record.body)
+  if (page.next_after === null) break
   after = page.next_after
-} while (after !== null)
+}
 ```
 
 Each `results` entry corresponds to the operation at the same position.
