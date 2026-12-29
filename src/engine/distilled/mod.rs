@@ -694,7 +694,7 @@ pub(super) struct Recomputer<'a> {
 }
 
 impl Recomputer<'_> {
-    fn resolve(
+    pub(super) fn resolve(
         &self,
         raw: &RetrievalIndex,
         source: &SharedStore,

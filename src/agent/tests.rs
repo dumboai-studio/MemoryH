@@ -359,3 +359,139 @@ fn concurrent_same_slot_retry_cannot_commit_after_coordinate_rejection() {
     );
     assert_eq!(s.backend.revision().unwrap(), 2);
 }
+
+#[test]
+fn duplicate_receipts_survive_sealing_replacements_retractions_and_restart() {
+    let (dir, s) = test_service(Some("team"));
+    let same = "Run both themes before release.";
+    let original = run(
+        &s,
+        Operation::Put,
+        json!({"key":"checks","body":same,"tags":["ui"]}),
+    );
+    // Produce retired and sealed postings with the same tokens and different bytes.
+    for n in 0..40 {
+        run(
+            &s,
+            Operation::Put,
+            json!({"key":format!("order{n}"),"body":"Release before run both themes."}),
+        );
+    }
+    let rev = s.revision().unwrap();
+    drop(s);
+    let open = || {
+        MemoryService::from_store(Store::open(dir.path(), Options::default()).unwrap())
+            .with_namespace(Some("team".into()))
+    };
+    let s = open();
+    let request = json!({"key":"alias","body":same,"request_id":"dedup","tags":["other"]});
+    let duplicate = run(&s, Operation::Remember, request.clone());
+    assert_eq!(
+        duplicate,
+        json!({"key":"checks","id":original["id"],"status":"duplicate",
+                                 "revision":original["revision"],"written":false})
+    );
+    assert_eq!(s.revision().unwrap(), rev);
+    assert!(s.backend.get("alias").unwrap().is_none());
+    assert_eq!(
+        s.backend
+            .get("checks")
+            .unwrap()
+            .unwrap()
+            .memory
+            .meta
+            .unwrap()
+            .tags,
+        ["ui"]
+    );
+    assert!(
+        try_run(
+            &s,
+            Operation::Remember,
+            json!({"key":"alias","body":same,"expected_id":"stale"})
+        )
+        .is_err()
+    );
+    for ns in [json!(null), json!("other")] {
+        let result = run(
+            &s,
+            Operation::Remember,
+            json!({"key":format!("other-{ns}"),"body":same,"namespace":ns}),
+        );
+        assert_eq!(result["status"], "created");
+    }
+    run(
+        &s,
+        Operation::Remember,
+        json!({"key":"checks","body":"new policy","expected_id":original["id"]}),
+    );
+    let created = s.remember("independent", same).unwrap();
+    assert_eq!(created["status"], "created");
+    run(
+        &s,
+        Operation::Retract,
+        json!({"key":"independent","expected_id":created["id"]}),
+    );
+    drop(s);
+    let s = open();
+    let replay = run(&s, Operation::Remember, request);
+    assert_eq!(replay["status"], "duplicate");
+    assert_eq!(replay["id"], original["id"]);
+    assert_eq!(replay["active"], false);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(s.remember("alias", same).unwrap()["status"], "created");
+    assert_eq!(s.remember("symbol", "👍").unwrap()["status"], "created");
+    assert_eq!(s.remember("emoji", "👍").unwrap()["key"], "symbol");
+    assert_eq!(s.remember("another", "👍!").unwrap()["status"], "created");
+}
+
+#[test]
+fn concurrent_keys_only_create_one_copy() {
+    let (_dir, s) = test_service(None);
+    let start = std::sync::Barrier::new(8);
+    let results = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..8).map(|i| {
+            let start = &start;
+            let s = &s;
+            scope.spawn(move || {
+                start.wait();
+                run(s, Operation::Remember, json!({"key":format!("key{i}"),"body":"same","request_id":format!("req{i}")}))
+            })
+        }).collect();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(s.revision().unwrap(), 1);
+    assert_eq!(
+        results.iter().filter(|r| r["status"] == "created").count(),
+        1
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| r["id"] == results[0]["id"] && r["key"] == results[0]["key"])
+    );
+}
+
+#[test]
+fn concurrent_distinct_creates_make_progress_without_external_retries() {
+    let (_dir, service) = test_service(None);
+    const WRITERS: usize = 32;
+    let start = std::sync::Barrier::new(WRITERS);
+    std::thread::scope(|scope| {
+        for i in 0..WRITERS {
+            let start = &start;
+            let service = &service;
+            scope.spawn(move || {
+                let key = format!("checks.{i}");
+                let body = format!("Independent release check {i}");
+                start.wait();
+                let reply = service.remember(&key, &body).unwrap();
+                assert_eq!(reply["status"], "created");
+                assert_eq!(reply["key"], key);
+            });
+        }
+    });
+    assert_eq!(service.revision().unwrap(), WRITERS as u64);
+}

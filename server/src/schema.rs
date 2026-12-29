@@ -82,6 +82,11 @@ pub(crate) fn tool_definitions(engine: bool) -> Vec<Value> {
         "type":"string", "minLength":1, "maxLength":128,
         "description":"Unique ID for one logical save. Retry a timeout with the same arguments and ID, even after restart. A replay returns the original version, which may no longer be active. After a conflict, read the current state and use a new request_id for a new save."
     }));
+    if engine {
+        remember_props.insert("confirm_distinct".into(), json!({
+            "type":"string", "description":"Only after reviewing similar_found. Resubmit the same write and request_id with its confirmation_token here to create a distinct fact."
+        }));
+    }
     let mut recall_props = search_props.clone();
     recall_props["project"] = json!({"type":"string","description":"Project slug for project:<slug> context. Use namespace or tags for strict filtering."});
     recall_props["include_preferences"] = json!({"type":"boolean","default":true,"description":"Include recent preferences. False also omits preference-tagged query hits."});
@@ -89,7 +94,7 @@ pub(crate) fn tool_definitions(engine: bool) -> Vec<Value> {
     vec![
         json!({
             "name": "memory_remember",
-            "description": "Save one approved durable fact under a stable key. Creates, skips identical retries or replaces the active version in the same namespace. Omitted metadata is retained. Use memory_put for create-only.",
+            "description": "Save one approved durable fact under a stable key. New keys reuse exact duplicates in the namespace. On similar_found nothing was written. Review candidates before confirming a distinct fact. Existing keys retain omitted metadata. Use memory_put for create-only.",
             "inputSchema": {"type":"object","properties":remember_props,"required":["key","body"], "additionalProperties":false}
         }),
         json!({

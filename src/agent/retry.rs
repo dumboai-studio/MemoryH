@@ -26,6 +26,14 @@ pub(super) struct Request {
 }
 
 impl Request {
+    // Confirmation is a continuation of the same intent. Bind the token to
+    // that intent and to the exact set of immutable versions under review.
+    pub fn confirmation(&self, reserved_id: &str, records: &[Record]) -> String {
+        let mut ids: Vec<_> = records.iter().map(|r| &r.memory.id).collect();
+        ids.sort_unstable();
+        digest(serde_json::to_vec(&(&self.slot, &self.fingerprint, reserved_id, ids)).unwrap())
+    }
+
     pub fn parse(args: &Map<String, Value>, namespace: Option<&str>) -> Result<Self, String> {
         let token = opt_str(args, "request_id")?;
         if let Some(id) = &token
@@ -37,7 +45,10 @@ impl Request {
         // Explicit null namespace is resolved before canonicalizing optional fields.
         let mut fields: BTreeMap<_, _> = args
             .iter()
-            .filter(|(k, v)| !matches!(k.as_str(), "namespace" | "request_id") && !v.is_null())
+            .filter(|(k, v)| {
+                !matches!(k.as_str(), "namespace" | "request_id" | "confirm_distinct")
+                    && !v.is_null()
+            })
             .map(|(k, v)| (k.as_str(), Cow::Borrowed(v)))
             .collect();
         fields.insert("namespace", Cow::Owned(json!(namespace)));
@@ -102,7 +113,7 @@ impl Decision {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Reservation {
     pub before: Option<String>,
     // Older v1 journals only pinned a live ID. A missing guard for a
@@ -113,6 +124,8 @@ pub(super) struct Reservation {
     pub rejected: bool,
     pub id: String,
     pub unchanged: bool,
+    #[serde(default)]
+    pub duplicate: bool,
 }
 
 impl Reservation {
@@ -129,6 +142,7 @@ impl Reservation {
             rejected: false,
             id,
             unchanged,
+            duplicate: false,
         }
     }
 }
@@ -138,6 +152,7 @@ pub(super) struct Requests {
     journal: Mutex<Option<SharedStore>>,
     inflight: Mutex<HashSet<String>>,
     released: Condvar,
+    pub(super) create_retry: Mutex<()>,
 }
 
 pub(super) struct SlotGuard<'a> {
@@ -259,13 +274,28 @@ impl Requests {
         request: &Request,
         mut plan: Reservation,
     ) -> Result<(), ServiceError> {
-        let db = self.journal(directory)?;
         plan.rejected = true;
+        self.finish(directory, request, plan)
+    }
+
+    /// Replace a pending reservation with a terminal conflict or duplicate receipt.
+    pub fn finish(
+        &self,
+        directory: &Path,
+        request: &Request,
+        plan: Reservation,
+    ) -> Result<(), ServiceError> {
+        let db = self.journal(directory)?;
+        let prefix = if plan.duplicate {
+            "duplicate"
+        } else {
+            "rejected"
+        };
         let saved = Binding {
             fingerprint: request.fingerprint.clone(),
             decision: Decision::Attempt(plan),
         };
-        let id = format!("rejected-{}", request.slot);
+        let id = format!("{prefix}-{}", request.slot);
         let change = Mutation::Replace {
             expected_id: request.slot.clone(),
             memory: Memory {
@@ -280,7 +310,7 @@ impl Requests {
             Ok(_) => Ok(()),
             Err(crate::Error::Conflict(_)) if db.get_by_id(&id)?.is_some() => Ok(()),
             Err(e) => Err(ServiceError::Journal(format!(
-                "cannot record request conflict: {e}"
+                "cannot finalize request: {e}"
             ))),
         }
     }

@@ -49,14 +49,14 @@ impl EncodedBatch {
         self,
         store: &SharedStore,
         mutations: &[Mutation],
-        unchanged_since: Option<u64>,
+        guard: crate::storage::WriteGuard,
     ) -> Result<u64> {
         let vectors: Vec<_> = self
             .positions
             .iter()
             .map(|p| p.map(|i| self.values[i].as_slice()))
             .collect();
-        store.submit_prepared(mutations, Some(&vectors), self.prepared, unchanged_since)
+        store.submit_prepared(mutations, Some(&vectors), self.prepared, guard)
     }
 }
 

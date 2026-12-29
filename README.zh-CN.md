@@ -118,7 +118,7 @@ uv run --script examples/mcp_agent.py recall "发布前检查" --project memoryh
 
 | 工具 | 用途 | 关键参数 |
 | :--- | :--- | :--- |
-| `memory_remember` | 按固定键新增、去重或更新记忆 | `key`、`body`，可选 `expected_id`、`request_id` 及元数据 |
+| `memory_remember` | 新增、[跨键去重](docs/mcp.md#跨键去重)或更新记忆 | `key`、`body`，可选 `expected_id`、`request_id`、`confirm_distinct`（Engine）及元数据 |
 | `memory_recall` | 组合任务命中、近期偏好与项目背景 | `query`，可选 `project`、`include_preferences`、`max_chars` 及过滤条件 |
 | `memory_put` | 仅创建新记忆（活跃键冲突则报错） | `key`、`body`，可选 `id`、`source`、`namespace`、`tags`、会话坐标 |
 | `memory_replace` | 通过 MVCC `expected_id` 原子更正并隐藏旧版 | `key`、`expected_id`、`body` 及可选元数据 |

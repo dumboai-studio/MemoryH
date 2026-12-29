@@ -34,8 +34,10 @@ fn same_fact(current: &Memory, next: &Memory) -> bool {
     normalized(current) == normalized(next)
 }
 
-fn outcome(key: &str, plan: &Reservation, revision: u64) -> Value {
-    if plan.unchanged {
+pub(super) fn outcome(key: &str, plan: &Reservation, revision: u64) -> Value {
+    if plan.duplicate {
+        json!({"status":"duplicate","key":key,"id":plan.id,"revision":revision,"written":false})
+    } else if plan.unchanged {
         json!({"status":"unchanged", "key":key, "id":plan.id, "revision":revision})
     } else if let Some(old) = &plan.before {
         json!({"status":"replaced","key":key,"id":plan.id,"revision":revision,"supersedes":old})
@@ -86,7 +88,7 @@ impl MemoryService {
     ) -> Result<Option<Value>, ServiceError> {
         let guarded = args.get("expected_id").is_some_and(|id| !id.is_null());
         let Some(record) = self.backend.get_by_id(&plan.id)? else {
-            if plan.unchanged {
+            if plan.unchanged || plan.duplicate {
                 return Err("missing original version for an unchanged request".into());
             }
             if plan.rejected {
@@ -109,7 +111,7 @@ impl MemoryService {
         };
         let key = record.memory.key.as_str();
         let namespace = resolve_namespace(args, self.default_namespace.as_deref())?;
-        if expected_key != key
+        if (!plan.duplicate && expected_key != key)
             || args.get("body").and_then(Value::as_str) != Some(record.memory.body.as_str())
             || record
                 .memory
@@ -117,7 +119,7 @@ impl MemoryService {
                 .as_ref()
                 .and_then(|m| m.namespace.as_deref())
                 != namespace.as_deref()
-            || (!plan.unchanged && record.supersedes != plan.before)
+            || (!plan.unchanged && !plan.duplicate && record.supersedes != plan.before)
         {
             return Err("request reservation does not match the stored version".into());
         }
@@ -156,6 +158,12 @@ impl MemoryService {
         if expected.as_deref() == Some("") {
             return Err("expected_id must not be empty".into());
         }
+        let confirmation = opt_str(args, "confirm_distinct")?;
+        if let Some(token) = &confirmation
+            && (expected.is_some() || token.len() != 43)
+        {
+            return Err("confirm_distinct requires the token from a new-key review".into());
+        }
         let request = Request::parse(args, namespace.as_deref())?;
         let _slot = self.requests.lock_slot(&request);
         if key.starts_with(crate::DERIVED_KEY_PREFIX)
@@ -178,6 +186,15 @@ impl MemoryService {
         let mut next = self.build_memory(args, current.as_ref().map(|r| &r.memory))?;
         if next.body.trim().is_empty() {
             return Err("body must contain non-whitespace text".into());
+        }
+        if confirmation.is_some() && current.is_some() {
+            // A retry can replay its committed create, but a token never authorizes an edit.
+            if let Some(plan) = self.requests.existing(&self.dir, &request)?
+                && let Some(reply) = self.replay(args, &key, &plan, request.explicit)?
+            {
+                return Ok(reply);
+            }
+            return Err("confirm_distinct cannot replace an existing key".into());
         }
         let propose = || {
             let prior = current.as_ref().map(|r| &r.memory);
@@ -242,16 +259,10 @@ impl MemoryService {
                 memory: next,
             },
         };
-        // A live immutable ID already guards replacements. Older journals
-        // with no snapshot can still resume those against the reserved ID.
-        let since = plan
-            .snapshot
-            .unwrap_or_else(|| if plan.before.is_some() { snapshot } else { 0 });
-        match self.backend.apply_if_unchanged(&[change], since) {
-            Ok(revision) => Ok(outcome(&key, &plan, revision)),
+        match self.commit_remember(&change, snapshot, &plan, &request, confirmation.as_deref()) {
             // A concurrent retry can win after we looked up the reservation.
             // Only acknowledge the exact reserved version, never a later head.
-            Err(e @ Error::Conflict(_)) => {
+            Err(e @ ServiceError::Engine(Error::Conflict(_))) => {
                 if let Some(reply) = self.replay(args, &key, &plan, request.explicit)? {
                     return Ok(reply);
                 }
@@ -267,9 +278,9 @@ impl MemoryService {
                         return Ok(reply);
                     }
                 }
-                Err(e.into())
+                Err(e)
             }
-            Err(e) => Err(e.into()),
+            other => other,
         }
     }
 

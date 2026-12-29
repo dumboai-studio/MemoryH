@@ -824,7 +824,7 @@ impl Facets {
         }
         Some(group.matching(mask).collect())
     }
-    #[cfg(all(feature = "engine", test))]
+    #[cfg(feature = "engine")]
     pub fn matching_vectors(&self, index: &super::RetrievalIndex, filter: &MemoryFilter) -> usize {
         if filter.tags.is_empty() {
             let count = match &filter.namespace {

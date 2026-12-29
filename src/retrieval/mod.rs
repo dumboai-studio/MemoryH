@@ -651,6 +651,56 @@ impl RetrievalIndex {
             })
     }
 
+    /// An exact body must contain its rarest token and have the same token
+    /// count. Never apply a top-k cutoff here. The caller verifies the bytes.
+    #[cfg(feature = "agent")]
+    pub(crate) fn exact_body_candidates(
+        &self,
+        body: &str,
+        filter: &MemoryFilter,
+    ) -> Result<Vec<String>> {
+        let normalized = normalized_text(body);
+        let terms = tokenize(&normalized);
+        let mut rarest: Option<&PostingList> = None;
+        for term in &terms {
+            let Some(number) = self.lexicon.get(*term) else {
+                return Ok(Vec::new());
+            };
+            let list = &self.postings[number];
+            if rarest.is_none_or(|old| list.live < old.live) {
+                rarest = Some(list);
+            }
+        }
+        let Some(list) = rarest else {
+            // Punctuation and emoji may have no postings at all.
+            return Ok(self
+                .names
+                .iter()
+                .filter(|id| {
+                    self.document(id)
+                        .is_some_and(|d| d.len == 0 && self.facets.contains(d.number, filter))
+                })
+                .map(str::to_owned)
+                .collect());
+        };
+        let runs = std::iter::successors(list.frozen.as_deref(), |r| r.previous.as_deref());
+        for run in runs.clone() {
+            run.hits.verify()?;
+        }
+        let hits = list.hits.iter().chain(runs.flat_map(|r| r.hits.as_slice()));
+        Ok(hits
+            .filter(|hit| {
+                hit.length as usize == terms.len() && self.facets.contains(hit.doc, filter)
+            })
+            .filter_map(|hit| self.names.get(hit.doc).map(str::to_owned))
+            .collect())
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn has_vectors(&self, filter: &MemoryFilter) -> bool {
+        self.facets.matching_vectors(self, filter) != 0
+    }
+
     pub(crate) fn lexical(&self, text: &str, limit: usize) -> Result<Vec<String>> {
         self.lexical_filtered(text, limit, &Default::default())
     }

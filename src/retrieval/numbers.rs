@@ -114,7 +114,7 @@ impl VectorIds {
             Some(u64::from(n))
         }
     }
-    #[cfg(all(feature = "engine", test))]
+    #[cfg(feature = "engine")]
     pub fn len(&self) -> usize {
         self.small.len()
     }
