@@ -4,6 +4,7 @@ mod config;
 mod context_vectors;
 mod delivery;
 mod distilled;
+mod duplicates;
 mod encoder;
 mod evidence;
 pub(crate) use evidence::role_body;
@@ -24,8 +25,7 @@ mod splitter;
 mod tests;
 mod yuanbao;
 
-pub use crate::retrieval::scann::RecallOptions;
-pub use crate::retrieval::{RecallHit, RecomputeOptions, VariantRecall};
+pub use crate::retrieval::{RecallHit, RecallOptions, RecomputeOptions, VariantRecall};
 #[cfg(feature = "python")]
 pub(crate) use adapters::embedding_from_env;
 pub use adapters::{
@@ -46,7 +46,6 @@ pub use yuanbao::MEMORY_INSTRUCTION;
 
 use crate::inference::{EncodedBatch, encode_inputs};
 use crate::retrieval::context::SessionAnchors;
-use crate::retrieval::scann::{ScannLibrary, VectorIndex};
 use crate::{Mutation, Options, Query, Record, Result, SharedStore, Store};
 use inventory::{CachedInventory, select_inventory};
 #[cfg(test)]
@@ -226,7 +225,6 @@ pub struct MemoryEngine {
     context_vectors: Arc<context_vectors::ContextVectors>,
     recompute_cache: Option<Arc<distilled::RecomputeCache>>,
     store: SharedStore,
-    scann: Arc<VectorIndex>,
     models: EngineModels,
     writers: Arc<SessionWriters>,
     distilled: Option<Arc<distilled::Distiller>>,
@@ -235,7 +233,7 @@ pub struct MemoryEngine {
 impl MemoryEngine {
     pub fn open(path: impl AsRef<Path>, options: Options, models: EngineModels) -> Result<Self> {
         let path = path.as_ref();
-        let scann = ScannLibrary::load(&models.scann_library, models.recall)?;
+        models.recall.validate()?;
         let mut store = Store::open(path, options)?;
         bind_model(
             path,
@@ -245,13 +243,11 @@ impl MemoryEngine {
         )?;
         store.mark_model_bound();
         let store = store.into_shared();
-        let scann = Arc::new(VectorIndex::open(store.clone(), scann)?);
         let distilled = if models.derived_views_enabled()? {
             Some(Arc::new(distilled::Distiller::open(
                 path,
                 store.clone(),
                 models.clone(),
-                scann.library.clone(),
             )?))
         } else {
             None
@@ -261,7 +257,6 @@ impl MemoryEngine {
         Ok(Self {
             store,
             distilled,
-            scann,
             writers: Arc::default(),
             token_cache: Arc::default(),
             context_vectors: Arc::new(context_vectors::ContextVectors::new(
@@ -296,24 +291,45 @@ impl MemoryEngine {
         &self,
         options: crate::CompactionOptions,
     ) -> Result<crate::CompactionStats> {
-        let stats = self.store.compact_vectors_with(options)?;
-        if stats.compacted_segments > 0 {
-            self.scann.after_commit();
-        }
-        Ok(stats)
+        self.store.compact_vectors_with(options)
     }
 
     pub fn apply(&self, mutations: &[Mutation]) -> Result<u64> {
-        self.apply_batch(mutations, None)
+        self.apply_batch(mutations, Default::default(), None)
     }
 
     /// Also reject changes to any target key since this snapshot, including
     /// retractions that occurred while the caller or the encoder was busy.
     pub fn apply_if_unchanged(&self, mutations: &[Mutation], since: u64) -> Result<u64> {
-        self.apply_batch(mutations, Some(since))
+        self.apply_batch(
+            mutations,
+            crate::storage::WriteGuard {
+                since: Some(since),
+                ..Default::default()
+            },
+            None,
+        )
     }
 
-    fn apply_batch(&self, mutations: &[Mutation], unchanged_since: Option<u64>) -> Result<u64> {
+    fn recomputer(&self) -> distilled::Recomputer<'_> {
+        distilled::Recomputer {
+            context_vectors: &self.context_vectors,
+            encoder: &self.models.encoder,
+            options: self.models.recompute,
+            cache: self.recompute_cache.as_deref(),
+        }
+    }
+
+    pub(crate) fn shared_store(&self) -> &SharedStore {
+        &self.store
+    }
+
+    pub(crate) fn apply_batch(
+        &self,
+        mutations: &[Mutation],
+        guard: crate::storage::WriteGuard,
+        cached: Option<&[f32]>,
+    ) -> Result<u64> {
         let _foreground = self.models.foreground();
         crate::metadata::validate_originals(mutations)?;
         let reservation = self
@@ -322,8 +338,8 @@ impl MemoryEngine {
         let snapshot = self.store.retrieval_snapshot()?;
         let mut sessions = snapshot.context.sessions.clone();
         let mut written = HashMap::new();
-        let batch = self.encode_turns(&snapshot, &mut sessions, &mut written, mutations)?;
-        let revision = batch.commit(&self.store, mutations, unchanged_since)?;
+        let batch = self.encode_turns(&snapshot, &mut sessions, &mut written, mutations, cached)?;
+        let revision = batch.commit(&self.store, mutations, guard)?;
         if !mutations.is_empty() {
             self.after_commit(mutations.len() > 1);
             self.refresh_changes(&snapshot, &reservation);
@@ -345,7 +361,7 @@ impl MemoryEngine {
         let result = crate::inference::ingest_encoded(
             &self.store,
             mutations,
-            |batch| self.encode_turns(&snapshot, &mut sessions, &mut written, batch),
+            |batch| self.encode_turns(&snapshot, &mut sessions, &mut written, batch, None),
             || self.after_commit(true),
         );
         self.refresh_changes(&snapshot, &reservation);
@@ -401,7 +417,6 @@ impl MemoryEngine {
     }
 
     fn after_commit(&self, bulk: bool) {
-        self.scann.after_commit();
         if let Some(d) = &self.distilled {
             d.notify(bulk);
         }
@@ -413,6 +428,7 @@ impl MemoryEngine {
         sessions: &mut SessionAnchors,
         written: &mut HashMap<String, String>,
         batch: &[Mutation],
+        cached: Option<&[f32]>,
     ) -> Result<EncodedBatch> {
         let prepared = crate::retrieval::PreparedText::batch(batch);
         let inputs = batch
@@ -444,8 +460,16 @@ impl MemoryEngine {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut encoded =
-            encode_inputs(inputs.into_iter(), |texts| self.models.encoder.embed(texts))?;
+        let mut encoded = encode_inputs(inputs.into_iter(), |texts| {
+            // Reuse the duplicate probe only for the identical model input.
+            // Session context or a role prefix can change a turn's envelope.
+            if let (Some(vector), [Mutation::Put(memory)], [text]) = (cached, batch, texts)
+                && *text == self.models.encoder.index_body(&memory.body)?.as_ref()
+            {
+                return Ok(vec![vector.to_vec()]);
+            }
+            self.models.encoder.embed(texts)
+        })?;
         encoded.prepared = prepared;
         Ok(encoded)
     }
@@ -539,25 +563,18 @@ impl MemoryEngine {
         }
         let snapshot = snapshot.for_query(context, tagged.exclude_tag);
         side.restrict_time(context, &snapshot);
-        let base = self.scann.current();
         let read = distilled::ReadSnapshot {
             distiller: self.distilled.as_deref(),
             raw: &snapshot,
             source: &self.store,
             side: &side,
-            library: &self.scann.library,
-            base: &base,
+            recall: self.models.recall,
             heads: &heads,
             source_heads: &source_heads,
             revision: revision.revision(),
             exclude_tag: tagged.exclude_tag,
             context,
-            recomputer: Some(distilled::Recomputer {
-                context_vectors: &self.context_vectors,
-                encoder: &self.models.encoder,
-                options: self.models.recompute,
-                cache: self.recompute_cache.as_deref(),
-            }),
+            recomputer: Some(self.recomputer()),
         };
         let profile = search::run(self, &read, question, k, mode)?;
         // A selected hybrid card already represents its source records.

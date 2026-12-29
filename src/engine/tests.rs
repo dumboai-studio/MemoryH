@@ -210,7 +210,7 @@ mod hop_tests {
     }
 
     #[test]
-    #[ignore = "requires both configured ggml-metal models and the native ScaNN library"]
+    #[ignore = "requires configured ggml-metal models"]
     fn concurrent_session_writes_reopen_with_their_own_context_vectors() {
         use std::sync::Barrier;
         let dir = tempfile::tempdir().unwrap();

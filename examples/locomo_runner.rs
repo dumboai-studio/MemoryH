@@ -197,12 +197,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => return Err("expected at most two recall limits".into()),
     }
-    if let Some(threshold) = std::env::var_os("MEMORYH_SCANN_EXACT_THRESHOLD") {
-        recall.exact_threshold = threshold
-            .to_str()
-            .ok_or("invalid ScaNN threshold")?
-            .parse()?;
-    }
     let options = store_options()?;
     let models = PathBuf::from(model_dir);
     let models = EngineModels::load(models.join("qwen"), models.join("yuanbao"), runtime, 4)?

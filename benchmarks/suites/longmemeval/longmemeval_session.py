@@ -48,7 +48,7 @@ def native_worker(args):
     )
     bench = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bench)
-    binary, model, library, runtime = bench.prepare(
+    binary, model, runtime = bench.prepare(
         args.models_dir, example="longmemeval_runner"
     )
     with (
@@ -69,7 +69,6 @@ def native_worker(args):
             text=True,
             env={
                 **os.environ,
-                "MEMORYH_SCANN_LIB": str(library),
                 "MEMORYH_SPLITTER_ADDR": address,
             },
         )

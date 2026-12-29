@@ -118,7 +118,7 @@ uv run --script examples/mcp_agent.py recall "release checklist" --project memor
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| `memory_remember` | Create, deduplicate, or update a stable key | `key`, `body`, optional `expected_id`, `request_id`, metadata |
+| `memory_remember` | Create, [check duplicates](docs/server.md#review-a-possible-duplicate), or update a stable key | `key`, `body`, optional `expected_id`, `request_id`, `confirm_distinct` (Engine), metadata |
 | `memory_recall` | Compose ranked hits with recent preferences & project context | `query`, optional `project`, `include_preferences`, `max_chars`, filters |
 | `memory_put` | Create-only write (fails on active key conflict) | `key`, `body`, optional `id`, `source`, `namespace`, `tags`, session fields |
 | `memory_replace` | Atomically supersede a version via MVCC `expected_id` | `key`, `expected_id`, `body`, optional metadata |
@@ -172,7 +172,7 @@ cargo build --release --locked -p memoryh-server --features engine
 
 #### 1. Node.js (`@dumbo-ai/memoryh`) — Zero Compiler Required
 
-Prebuilt Node-API native modules for **macOS and Linux (ARM64 & x64)** — no Rust toolchain, Python, or install scripts needed. On Apple Silicon, the npm package also bundles the MLX adapter and ScaNN core (see [Node.js SDK & Apple Silicon setup](node/README.md#apple-silicon-setup)):
+Prebuilt Node-API native modules for **macOS and Linux (ARM64 & x64)** — no Rust toolchain, Python, or install scripts needed. On Apple Silicon, the npm package also bundles the MLX adapter (see [Node.js SDK & Apple Silicon setup](node/README.md#apple-silicon-setup)):
 
 ```sh
 npm install @dumbo-ai/memoryh
@@ -223,7 +223,7 @@ git clone https://github.com/dumboai-studio/MemoryH.git && cd MemoryH
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install "maturin>=1.10,<2"
 maturin develop --release --features python,engine,pyo3/extension-module
-bash scripts/build-scann.sh && uv run --script scripts/prepare-ggml.py
+uv run --script scripts/prepare-ggml.py
 ```
 
 On Apple Silicon, you can use native MLX with the [same `models.toml` as the server](docs/server.md#use-the-same-models-in-an-sdk). Run `bash scripts/prepare-mlx.sh` in place of the GGML preparation step and open a new or compatible store with `MemoryEngine.from_config("memoryh-demo")`.
@@ -308,7 +308,7 @@ Measured on an **Apple M4 (16 GiB)**:
 | :--- | :--- | :--- |
 | **Hot read latency (P50)** | **0.33 µs** (9.5× faster than SQLite) | In-process embedded read |
 | **Cold open (1M rows)** | **0.28–0.75 s / 135 MiB RAM** | Instant open without full replay |
-| **Vector scan (1M × 1024-dim)** | **28.6 ms** (19.5× faster than FP32) | Exact scan, **1.05 GB** RAM (vs. 4.10 GB FP32) |
+| **Vector scan (1M × 1024-dim)** | **28.6 ms** (19.5× faster than FP32) | Pure-Rust SQ8 + SIMD exact scan, **1.05 GB** RAM (vs. 4.10 GB FP32) |
 | **Compact vector storage** | **244.9 MiB** (-74.6% vs. FP32) | **492.8 MiB** total across 500 stores (-59.4% vs. 1,213.4 MiB), zero Recall@20 loss |
 
 ### LongMemEval-S
@@ -438,11 +438,11 @@ flowchart LR
 ```
 
 - **Versioned Storage** — Embedded MVCC engine storing all state in one local directory with full revision history and crash recovery.
-- **Hybrid Recall** — Combines lexical and dense vector search with `namespace`, `tags`, and temporal filtering.
+- **Hybrid Recall** — Combines Block-Max BM25 lexical search and pure-Rust SIMD SQ8 exact vector search (no external C++ ANN index) with `namespace`, `tags`, and temporal filtering.
 - **Derived Views & Reasoning** — Incrementally builds background summaries and runs evidence reranking and multi-hop follow-ups across sessions.
 - **Verbatim Delivery** — Packages token-budgeted original turns with exact provenance instead of lossy rewrites.
 
-> For storage layout, WAL & memory-mapped indexes, SIMD/ScaNN internals, distillation, and concurrency boundaries, see [Architecture & Retrieval](docs/architecture.md) *(zh-CN)*.
+> For storage layout, WAL & memory-mapped indexes, SIMD/SQ8 internals, distillation, and concurrency boundaries, see [Architecture & Retrieval](docs/architecture.md) *(zh-CN)*.
 
 ---
 

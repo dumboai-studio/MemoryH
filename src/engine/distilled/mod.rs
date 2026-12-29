@@ -9,10 +9,7 @@ pub(super) use rollup::{Rollup, merge_winning_pages};
 pub(super) use worker::{Activity, Distiller, Foreground};
 
 use super::{QueryContext, QueryIntent, fusion_order, session_date};
-use crate::retrieval::{
-    RecomputeBatch, RetrievalIndex,
-    scann::{ScannBase, ScannLibrary},
-};
+use crate::retrieval::{RecallOptions, RecomputeBatch, RetrievalIndex};
 use crate::{Query, Record, Result, SharedStore};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -334,7 +331,6 @@ pub(super) struct Snapshot {
     pub through_revision: u64,
     pub atoms: atom_index::AtomIndex,
     index: Arc<RetrievalIndex>,
-    base: Arc<ScannBase>,
     entries: im::HashMap<String, Arc<Summary>>,
     // The persisted tags are the intersection (positive predicates). When
     // excluding a tag, a single matching citation is sufficient.
@@ -505,7 +501,7 @@ impl Snapshot {
     fn recall(
         &self,
         q: &[Query<'_>],
-        library: &ScannLibrary,
+        recall: RecallOptions,
         intent: QueryIntent,
         context: &QueryContext,
         stage: Stage,
@@ -532,13 +528,9 @@ impl Snapshot {
             }
             false
         };
-        let pool = self.index.candidates_matching(
-            q,
-            library,
-            &self.base,
-            &context.filter,
-            &mut eligible,
-        )?;
+        let pool = self
+            .index
+            .candidates_matching(q, recall, &context.filter, &mut eligible)?;
         let mut ids: Vec<_> = fusion_order(&pool.ids, &pool.lanes)
             .into_iter()
             .map(|i| pool.ids[i].clone())
@@ -702,7 +694,7 @@ pub(super) struct Recomputer<'a> {
 }
 
 impl Recomputer<'_> {
-    fn resolve(
+    pub(super) fn resolve(
         &self,
         raw: &RetrievalIndex,
         source: &SharedStore,
@@ -806,8 +798,7 @@ pub(super) struct ReadSnapshot<'a> {
     pub raw: &'a RetrievalIndex,
     pub source: &'a SharedStore,
     pub side: &'a Snapshot,
-    pub library: &'a ScannLibrary,
-    pub base: &'a ScannBase,
+    pub recall: RecallOptions,
     pub heads: &'a crate::storage::Heads,
     pub source_heads: &'a crate::storage::Heads,
     pub revision: u64,
@@ -835,12 +826,8 @@ impl ReadSnapshot<'_> {
     }
 
     pub(super) fn can_probe(&self) -> bool {
-        self.raw.can_probe(
-            self.base,
-            self.library.options,
-            &self.context.filter,
-            self.recomputer.map_or(0, |r| r.options.max_recompute),
-        )
+        self.raw
+            .can_probe(self.recomputer.map_or(0, |r| r.options.max_recompute))
     }
 
     pub(super) fn as_of(&self) -> AsOf<'_> {
@@ -856,16 +843,14 @@ impl ReadSnapshot<'_> {
         match &self.recomputer {
             Some(recomputer) => self.raw.candidates_with_recompute(
                 queries,
-                self.library.options,
-                self.base,
+                self.recall,
                 &self.context.filter,
                 recomputer.options,
                 |ids, batch| recomputer.resolve(self.raw, self.source, ids, batch),
             ),
-            None => {
-                self.raw
-                    .candidates_filtered(queries, self.library, self.base, &self.context.filter)
-            }
+            None => self
+                .raw
+                .candidates_filtered(queries, self.recall, &self.context.filter),
         }
     }
 
@@ -895,7 +880,7 @@ impl ReadSnapshot<'_> {
                         question,
                         whole.text,
                         &self.context.filter,
-                        self.library.options.keyword_limit,
+                        self.recall.keyword_limit,
                     )?;
                     return Ok(pool);
                 }
@@ -911,7 +896,7 @@ impl ReadSnapshot<'_> {
         }
         let (raw, side) = rayon::join(raw_recall, || {
             self.side
-                .recall(queries, self.library, intent, self.context, stage, |card| {
+                .recall(queries, self.recall, intent, self.context, stage, |card| {
                     card.meta.through_revision <= self.revision
                         && !self.raw.contains_id(&card.record.memory.id)
                         && card

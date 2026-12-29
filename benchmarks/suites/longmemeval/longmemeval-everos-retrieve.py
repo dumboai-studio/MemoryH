@@ -36,10 +36,6 @@ LIB_SUFFIX = "dylib" if sys.platform == "darwin" else "so"
 GGML_LIBRARY = f"libmemoryh-ggml-ffi.{LIB_SUFFIX}"
 
 
-def scann_library():
-    return Path(os.environ.get("MEMORYH_SCANN_LIB", ROOT / f"target/scann-eval/deps/build/libscann_core.{LIB_SUFFIX}"))
-
-
 def ort_library():
     return Path(os.environ.get("ONNX_RUNTIME_LIB", ROOT / "target/ort-cpu/build/Release" / ("libonnxruntime.1.32.0.dylib" if sys.platform == "darwin" else "libonnxruntime.so.1.32.0")))
 
@@ -153,8 +149,6 @@ def start_worker(binary, initial_store, address, settings, log, *, recall_limits
         os.environ,
         **settings,
         MEMORYH_SPLITTER_ADDR=address,
-        MEMORYH_SCANN_EXACT_THRESHOLD="19999",
-        MEMORYH_SCANN_LIB=str(scann_library()),
     )
     for key in (*DEVICE_SETTINGS, "MEMORYH_ENCODER_GGML_DIR", "MEMORYH_RERANKER_GGML_DIR",
                 "MEMORYH_ENCODER_MPS_DIR", "MEMORYH_MAIN_CANDIDATES",
@@ -251,7 +245,7 @@ def open_snapshot(proc, directory, number, turns, batch_size, cache, qid):
                     raise RuntimeError("native worker failed to release the indexed history")
                 # Only freeze the original store. Query-time and background
                 # products must belong to the run opening its private copy.
-                for sidecar in [*store.glob(".memoryh-views-*"), *store.glob(".memoryh-scann-*")]:
+                for sidecar in store.glob(".memoryh-views-*"):
                     shutil.rmtree(sidecar)
                 (store / "LOCK").unlink(missing_ok=True)
                 put(stage / "files.json", store_hashes(store))
@@ -403,7 +397,6 @@ def main(prepare_only):
             ROOT / "native/mps/yuanbao-mps.cpp",
             ROOT / "scripts/prepare-yuanbao-mps.py",
             ROOT / "benchmarks/suites/scann/benchmark-scann.py",
-            ROOT / "native/scann/bridge.cc",
             ROOT / "Cargo.toml",
             ROOT / "Cargo.lock",
         ]
@@ -433,7 +426,6 @@ def main(prepare_only):
         "top_k": 20,
         "vector_limit": 128,
         "keyword_limit": 32,
-        "exact_threshold": 19_999,
         "unit": "one dated speaker turn",
         "reranker": "Yuanbao MPS",
         "insert_batch": 1024,
@@ -445,7 +437,6 @@ def main(prepare_only):
     models = ROOT / "target/memoryh-models"
     paths = [
         models / "qwen/tokenizer.json", models / "yuanbao/tokenizer.json",
-        scann_library(),
     ]
     remote_embed = bool(os.environ.get("MEMORYH_EMBED_BASE_URL"))
     remote_rank = bool(os.environ.get("MEMORYH_RERANK_BASE_URL"))
@@ -530,7 +521,6 @@ def main(prepare_only):
                 "top_k",
                 "vector_limit",
                 "keyword_limit",
-                "exact_threshold",
                 "unit",
                 "reranker",
             )

@@ -78,14 +78,10 @@ fn source_cutoff_precedes_summary_top_k_and_does_not_change_other_queries() -> R
         });
     }
     store.apply(&originals)?;
-    let lib = ScannLibrary::load(
-        &ScannLibrary::default_path(),
-        crate::retrieval::scann::RecallOptions {
-            vector_limit: 1,
-            keyword_limit: 1,
-            ..Default::default()
-        },
-    )?;
+    let recall = RecallOptions {
+        vector_limit: 1,
+        keyword_limit: 1,
+    };
     let search = |context: QueryContext| -> Result<_> {
         let mut view = side.clone();
         let raw = store.index.retrieval.for_query(&context, None);
@@ -97,7 +93,7 @@ fn source_cutoff_precedes_summary_top_k_and_does_not_change_other_queries() -> R
         Ok(view
             .recall(
                 &[q],
-                &lib,
+                recall,
                 QueryIntent::Lookup,
                 &context,
                 Stage::First,
@@ -400,14 +396,13 @@ fn calendar_fills_all_four_places_after_scope_and_time_filters() -> Result<()> {
         ..Default::default()
     };
     snapshot.restrict_time(&context, &RetrievalIndex::default());
-    let lib = ScannLibrary::load(&ScannLibrary::default_path(), Default::default())?;
     let query = Query {
         text: "today",
         embedding: None,
     };
     let plans = snapshot.recall(
         &[query],
-        &lib,
+        RecallOptions::default(),
         QueryIntent::Lookup,
         &context,
         Stage::First,
@@ -436,7 +431,7 @@ fn hybrid_leads_its_anchor_even_when_aspects_pinned_a_child_first() {
 }
 
 #[test]
-#[ignore = "requires local Qwen models, native ScaNN and the loopback planner"]
+#[ignore = "requires local Qwen models and the loopback planner"]
 fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
     use crate::engine::{EngineModels, MemoryEngine, RecallOptions, hop::HopSearch};
     let models = EngineModels::load(
@@ -449,7 +444,6 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
     .with_recall_options(RecallOptions {
         vector_limit: 1,
         keyword_limit: 1,
-        ..Default::default()
     });
     let _foreground = models.splitter.router.activity.enter();
     let dir = tempfile::tempdir().unwrap();
@@ -515,13 +509,11 @@ fn native_followup_recalls_target_summary_and_scores_only_the_new_records() {
         question_date: session_date("2024-04-01"),
         ..Default::default()
     };
-    let base = store.scann.current();
     let read = ReadSnapshot {
         raw: &raw,
         source: &store.store,
         side: &side,
-        library: &store.scann.library,
-        base: &base,
+        recall: store.models.recall,
         heads: &heads,
         revision: cursor.revision(),
         context: &context,
@@ -773,7 +765,7 @@ fn fifty_session_rollup_slices_by_head_and_date_and_projects_distinct_habits() {
 }
 
 #[test]
-#[ignore = "requires local Qwen models, native ScaNN and the four-slot loopback planner"]
+#[ignore = "requires local Qwen models and the four-slot loopback planner"]
 fn native_rollup_survives_retraction_and_excludes_future_sessions_before_redistilling() {
     use crate::engine::{EngineModels, MemoryEngine};
     use std::collections::BTreeSet;
@@ -1134,14 +1126,10 @@ fn graph_reverse_index_is_optional_and_tracks_removal_of_each_source() -> Result
 #[test]
 fn one_excluded_source_masks_a_card_before_both_lanes_follow_up_and_calendar() -> Result<()> {
     let (_dir, store, mut side) = mixed_source_cards()?;
-    let lib = ScannLibrary::load(
-        &ScannLibrary::default_path(),
-        crate::retrieval::scann::RecallOptions {
-            vector_limit: 1,
-            keyword_limit: 1,
-            ..Default::default()
-        },
-    )?;
+    let recall = RecallOptions {
+        vector_limit: 1,
+        keyword_limit: 1,
+    };
     let context = QueryContext {
         question_date: session_date("2025-01-02"),
         ..Default::default()
@@ -1165,7 +1153,7 @@ fn one_excluded_source_masks_a_card_before_both_lanes_follow_up_and_calendar() -
             let hits = |s: &Snapshot| {
                 s.recall(
                     std::slice::from_ref(&q),
-                    &lib,
+                    recall,
                     QueryIntent::Lookup,
                     &context,
                     stage,
@@ -1181,7 +1169,7 @@ fn one_excluded_source_masks_a_card_before_both_lanes_follow_up_and_calendar() -
             text: "today",
             embedding: None,
         }],
-        &lib,
+        recall,
         QueryIntent::Lookup,
         &context,
         Stage::First,
@@ -1221,14 +1209,10 @@ fn lagging_cards_do_not_displace_a_dual_channel_winner_below_the_stage_quota() -
             side.insert_sourced(s, &store.index.retrieval)?;
         }
     }
-    let library = ScannLibrary::load(
-        &ScannLibrary::default_path(),
-        crate::retrieval::scann::RecallOptions {
-            vector_limit: 32,
-            keyword_limit: 32,
-            ..Default::default()
-        },
-    )?;
+    let recall = RecallOptions {
+        vector_limit: 32,
+        keyword_limit: 32,
+    };
     let context = QueryContext::default();
     let mut masked = side.clone();
     masked.exclude_tag("preference");
@@ -1239,7 +1223,7 @@ fn lagging_cards_do_not_displace_a_dual_channel_winner_below_the_stage_quota() -
                     text: "coffee",
                     embedding: Some(&[1., 0.]),
                 }],
-                &library,
+                recall,
                 QueryIntent::Lookup,
                 &context,
                 stage,
@@ -1267,16 +1251,11 @@ fn lagging_cards_leave_space_for_live_evidence_and_still_request_repair() -> Res
         question_date: session_date("2025-01-02"),
         ..Default::default()
     };
-    let base = ScannBase::default();
     for limit in [1, 128] {
-        let library = ScannLibrary::load(
-            &ScannLibrary::default_path(),
-            crate::retrieval::scann::RecallOptions {
-                vector_limit: limit,
-                keyword_limit: limit,
-                ..Default::default()
-            },
-        )?;
+        let recall = RecallOptions {
+            vector_limit: limit,
+            keyword_limit: limit,
+        };
         let read = ReadSnapshot {
             raw: &raw,
             heads: &heads,
@@ -1285,8 +1264,7 @@ fn lagging_cards_leave_space_for_live_evidence_and_still_request_repair() -> Res
             revision: cursor.revision(),
             context: &context,
             source: &store,
-            library: &library,
-            base: &base,
+            recall,
             exclude_tag: None,
             distiller: None,
             recomputer: None,

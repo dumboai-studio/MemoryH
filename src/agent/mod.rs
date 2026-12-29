@@ -13,6 +13,7 @@
 //! # Ok(()) }
 //! ```
 mod backend;
+mod duplicates;
 #[cfg(feature = "engine")]
 mod graph;
 mod operations;
@@ -115,7 +116,7 @@ impl Operation {
                 | "standalone" | "role" | "timestamp_ms" | "entities" => true,
                 "id" => !matches!(self, Self::Remember),
                 "expected_id" => !matches!(self, Self::Put),
-                "request_id" => matches!(self, Self::Remember),
+                "request_id" | "confirm_distinct" => matches!(self, Self::Remember),
                 _ => false,
             },
             Self::Search | Self::Recall => match field {

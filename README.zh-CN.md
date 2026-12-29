@@ -118,7 +118,7 @@ uv run --script examples/mcp_agent.py recall "发布前检查" --project memoryh
 
 | 工具 | 用途 | 关键参数 |
 | :--- | :--- | :--- |
-| `memory_remember` | 按固定键新增、去重或更新记忆 | `key`、`body`，可选 `expected_id`、`request_id` 及元数据 |
+| `memory_remember` | 新增、[跨键去重](docs/mcp.md#跨键去重)或更新记忆 | `key`、`body`，可选 `expected_id`、`request_id`、`confirm_distinct`（Engine）及元数据 |
 | `memory_recall` | 组合任务命中、近期偏好与项目背景 | `query`，可选 `project`、`include_preferences`、`max_chars` 及过滤条件 |
 | `memory_put` | 仅创建新记忆（活跃键冲突则报错） | `key`、`body`，可选 `id`、`source`、`namespace`、`tags`、会话坐标 |
 | `memory_replace` | 通过 MVCC `expected_id` 原子更正并隐藏旧版 | `key`、`expected_id`、`body` 及可选元数据 |
@@ -172,7 +172,7 @@ cargo build --release --locked -p memoryh-server --features engine
 
 #### 1. Node.js (`@dumbo-ai/memoryh`) —— 免编译直接用
 
-内置 **macOS 与 Linux（ARM64 / x64）** 四个平台的 Node-API 原生模块，无需 Rust 编译器、Python 或构建脚本。Apple Silicon 版本还内置 MLX 适配库与 ScaNN 检索库（详见 [Node.js SDK 与 Apple Silicon 配置](node/README.md#apple-silicon-setup)）：
+内置 **macOS 与 Linux（ARM64 / x64）** 四个平台的 Node-API 原生模块，无需 Rust 编译器、Python 或构建脚本。Apple Silicon 版本还内置 MLX 适配库（详见 [Node.js SDK 与 Apple Silicon 配置](node/README.md#apple-silicon-setup)）：
 
 ```sh
 npm install @dumbo-ai/memoryh
@@ -223,7 +223,7 @@ git clone https://github.com/dumboai-studio/MemoryH.git && cd MemoryH
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install "maturin>=1.10,<2"
 maturin develop --release --features python,engine,pyo3/extension-module
-bash scripts/build-scann.sh && uv run --script scripts/prepare-ggml.py
+uv run --script scripts/prepare-ggml.py
 ```
 
 Apple Silicon 可使用原生 MLX，与 Server [共用 `models.toml`](docs/server.md#use-the-same-models-in-an-sdk)。将准备 GGML 的步骤换成 `bash scripts/prepare-mlx.sh`，再用 `MemoryEngine.from_config("memoryh-demo")` 打开新库或使用相同 MLX 向量空间的已有库。
@@ -308,7 +308,7 @@ fn main() -> memoryh::Result<()> {
 | :--- | :--- | :--- |
 | **热读延迟（P50）** | **0.33 µs**（快于 SQLite 9.5×） | 进程内嵌入式直读 |
 | **百万行冷启动** | **0.28–0.75 s / 135 MiB** | 无需全量重放即可打开 |
-| **百万向量扫描（1024 维）** | **28.6 ms**（较 FP32 提速 19.5×） | 精确扫描，常驻内存 **1.05 GB**（对比 FP32 4.10 GB） |
+| **百万向量扫描（1024 维）** | **28.6 ms**（较 FP32 提速 19.5×） | 纯 Rust SQ8 + SIMD 精确扫描，常驻内存 **1.05 GB**（对比 FP32 4.10 GB） |
 | **紧凑向量存储** | **244.9 MiB**（较 FP32 减少 74.6%） | 500 库总体积 **492.8 MiB**（较 FP32 1,213.4 MiB 减少 59.4%），Recall@20 零损失 |
 
 ### LongMemEval-S
@@ -438,11 +438,11 @@ flowchart LR
 ```
 
 - **版本化存储** —— 单目录嵌入式 MVCC 引擎，支持完整修订历史与崩溃自愈。
-- **混合召回** —— 融合词法与向量检索，原生支持 `namespace`、`tags` 与时间范围过滤。
+- **混合召回** —— 融合 Block-Max BM25 词法检索与纯 Rust SIMD SQ8 精确向量扫描（无需外部 C++ ANN 索引），原生支持 `namespace`、`tags` 与时间范围过滤。
 - **派生视图与推理** —— 后台增量提炼结构化摘要，在跨会话复杂提问时执行证据重排与多跳追索。
 - **逐字交付** —— 在上下文预算内组装带原句出处的原始对话证据，避免有损改写。
 
-> 关于底层文件格式、WAL 与内存映射索引、SIMD / ScaNN 实现、蒸馏机制与并发边界，详见[架构与检索原理](docs/architecture.md)。
+> 关于底层文件格式、WAL 与内存映射索引、SIMD / SQ8 实现、蒸馏机制与并发边界，详见[架构与检索原理](docs/architecture.md)。
 
 ---
 

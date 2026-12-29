@@ -22,12 +22,11 @@ test('checking setup does not load the addon, change paths or create model files
     assert.throws(() => mlxEnvironment(models), /Apple Silicon/)
     return
   }
-  const before = process.env.MEMORYH_SCANN_LIB
+  const before = process.env.MEMORYH_MLX_LIB
   const env = mlxEnvironment(models)
   assert.equal(env.MEMORYH_MODEL_DIR, models)
   assert.equal(env.MEMORYH_MLX_LIB, join(models, 'mlx-native/libmemoryh-mlx-ffi.dylib'))
-  assert.equal(process.env.MEMORYH_SCANN_LIB, before)
-  if (!existsSync(env.MEMORYH_SCANN_LIB)) return // addon-only development build
+  assert.equal(process.env.MEMORYH_MLX_LIB, before)
   for (const [dir, files] of [
     ['mlx-native', ['libmlx.dylib', 'mlx.metallib', 'libmemoryh-mlx-ffi.dylib']],
     ...['qwen', 'yuanbao'].map(dir => [dir, ['config.json', 'tokenizer.json', 'model.safetensors']]),

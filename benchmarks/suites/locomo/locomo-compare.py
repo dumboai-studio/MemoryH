@@ -161,7 +161,7 @@ class Native:
 
 @contextmanager
 def open_native(
-    index, date, runtime, address, library, vector_limit, *, keyword_limit=None, mps_dir=None
+    index, date, runtime, address, vector_limit, *, keyword_limit=None, mps_dir=None
 ):
     keyword_limit = vector_limit if keyword_limit is None else keyword_limit
     env = os.environ.copy()
@@ -181,7 +181,6 @@ def open_native(
             env={
                 **env,
                 "MEMORYH_SPLITTER_ADDR": address,
-                "MEMORYH_SCANN_LIB": str(library),
             },
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -210,11 +209,11 @@ def runtime_context():
     bench = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bench)
     status("retrieve", "正在加载 MemoryH 本机模型")
-    llama, splitmodel, library, runtime = bench.prepare(
+    llama, splitmodel, runtime = bench.prepare(
         ROOT / "target/memoryh-models", example="locomo_runner"
     )
     with bench.local_splitter(llama, splitmodel, OUT) as address:
-        yield runtime, address, library
+        yield runtime, address
 
 
 async def search_one(engine, qa, qi, conversation, reference, vector_limit):
@@ -278,7 +277,7 @@ async def retrieve(data, items, vector_limit, keyword_limit, compare_id, backend
     limits_label = f"向量 {vector_limit} 条，关键词 {keyword_limit} 条"
     if mps_dir is not None and pilot:
         adopt_gpu_rows(items, vector_limit)
-    with runtime_context() as (runtime, address, library):
+    with runtime_context() as (runtime, address):
         for c, entry in enumerate(data):
             jobs = [(qid, qi, qa) for qid, ci, qi, qa in items if ci == c]
             pending = []
@@ -303,7 +302,6 @@ async def retrieve(data, items, vector_limit, keyword_limit, compare_id, backend
                         iso(reference),
                         runtime,
                         address,
-                        library,
                         vector_limit,
                         keyword_limit=keyword_limit,
                         mps_dir=mps_dir,
@@ -394,7 +392,6 @@ async def retrieve(data, items, vector_limit, keyword_limit, compare_id, backend
                                     iso(reference),
                                     runtime,
                                     address,
-                                    library,
                                     vector_limit,
                                     keyword_limit=keyword_limit,
                                 )

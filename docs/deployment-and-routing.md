@@ -25,31 +25,28 @@
 ### 路线 A：进程内 `ggml-metal`（macOS Apple Silicon）或 `ggml-cuda`（Linux）原生加速（推荐）
 
 ```sh
-# 1. 如需大库分区检索，编译可选的 Google ScaNN 原生动态库（默认输出至 target/scann-eval/deps/build/）
-bash scripts/build-scann.sh
-
-# 2. 转换并构建 GGML Q8_0 编码器、Yuanbao 重排器与进程内动态库 libmemoryh-ggml-ffi
+# 1. 转换并构建 GGML Q8_0 编码器、Yuanbao 重排器与进程内动态库 libmemoryh-ggml-ffi
 uv run --script scripts/prepare-ggml.py
 export MEMORYH_ENCODER_GGML_DIR="$PWD/target/qwen-ggml-q8"
 export MEMORYH_RERANKER_GGML_DIR="$PWD/target/qwen-ggml-q8"
 
-# 3. 准备生成模型权重（若尚未下载）并启动本机四并发槽位 llama-server（默认监听 127.0.0.1:8080）
+# 2. 准备生成模型权重（若尚未下载）并启动本机四并发槽位 llama-server（默认监听 127.0.0.1:8080）
 target/scann-eval/deps/llama/llama-server \
   -m target/memoryh-models/splitter/Qwen3.5-2B-Q4_K_M.gguf \
   -a memoryh-qwen3.5-2b --host 127.0.0.1 --port 8080 \
   -ngl 99 -fa on -t 2 -tb 2 -np 4 -c 16384 --reasoning off --cache-prompt --cache-ram 512
 ```
 
-### 路线 B：macOS Apple Silicon 一键准备与回归验证（CPU ONNX + ScaNN + `llama-server`）
+### 路线 B：macOS Apple Silicon 一键准备与回归验证（CPU ONNX + `llama-server`）
 
 ```sh
-# 自动准备模型快照、编译 ScaNN 与 CPU ONNX Runtime，并运行 21 题中文多分支与更正回归验证
+# 自动准备模型快照与 CPU ONNX Runtime，并运行 21 题中文多分支与更正回归验证
 python3 benchmarks/suites/scann/benchmark-scann.py
 ```
 
 ### Linux 环境补充说明
 
-- 运行 `bash scripts/build-scann.sh` 与 `bash scripts/fetch-models.sh` 可自动拉取模型并编译 ScaNN 动态库。
+- 运行 `bash scripts/fetch-models.sh` 可自动拉取本地 ONNX 模型权重与分词器。
 - 如使用 NVIDIA GPU，安装 CUDA Toolkit 后执行 `uv run --script scripts/prepare-ggml.py` 即可生成 `ggml-cuda` 版 `libmemoryh-ggml-ffi.so`。
 - 如使用 CPU ONNX 或自建 `llama-server`，请通过环境变量 `ONNX_RUNTIME_LIB` 与 `MEMORYH_LLAMA_SERVER` 指定对应路径（或直接通过下方路由环境变量接入 vLLM / SGLang / Ollama / 云端 API）。
 
@@ -93,7 +90,7 @@ export MEMORYH_LLM_DIALECT=local_compat
 
 ### 拓扑 3：无本地权重的纯远程推理池
 
-存储节点本地无需 GPU 与模型权重，仅需保留两个 `tokenizer.json`（可通过 `bash scripts/fetch-models.sh` 在已设置 `MEMORYH_EMBED_BASE_URL` 与 `MEMORYH_RERANK_BASE_URL` 时仅拉取分词器）及 ScaNN 动态库：
+存储节点本地无需 GPU 与模型权重，仅需保留两个 `tokenizer.json`（可通过 `bash scripts/fetch-models.sh` 在已设置 `MEMORYH_EMBED_BASE_URL` 与 `MEMORYH_RERANK_BASE_URL` 时仅拉取分词器）：
 
 ```sh
 export MEMORYH_EMBED_BASE_URL=https://embed.example/v1
@@ -214,7 +211,6 @@ history = engine.history("team-a:release")
 | `MEMORYH_VECTOR_STORAGE` | `fp32` | 设为 `compact_sq8` 直接以紧凑 SQ8 格式落盘向量（减少约 74.6% 纯向量磁盘体积） |
 | `MEMORYH_COMPACT_RECOMPUTE_BUDGET` / `_SIGMA` | `16` / `2.0` | 所有子问题和追问共享可选 SQ8 复算预算。`_SIGMA` 控制误差带倍数（`inf` 启用最坏上界）。预算设为 `0` 可关闭这部分复算。前文变化时仍要以可见输入计算相关性 |
 | `MEMORYH_EMBED_DIMENSION` / `MEMORYH_EMBED_SPACE` | 1024 维，标准 Qwen 名称可省略空间名 | 自定义 HTTP 编码器的输出维度与持久化空间标识 |
-| `MEMORYH_SCANN_LIB` | `target/scann-eval/deps/build/libscann_core.*` | 显式指定原生 ScaNN 桥接动态库路径 |
 | `MEMORYH_MAIN_CANDIDATES` | 本地 `24→64` / 远程 `64` | 整题送入 Yuanbao 重排的候选上限（显式设置时采用固定预算） |
 | `MEMORYH_ASPECT_CANDIDATES` | `16`（MiniLM 为 `40`） | 每个子问从向量与关键词榜交替保留的最大重排候选数 |
 | `MEMORYH_MAX_HOPS` | `2` | 串行多跳最大轮数（含首跳，可设为 `3`） |

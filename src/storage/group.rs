@@ -65,10 +65,18 @@ struct Queue {
     pending: VecDeque<Request>,
 }
 
+/// A normal CAS watches only target keys. A new remember also depends on
+/// cross-key results and must recheck them if the snapshot changed in flight.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct WriteGuard {
+    pub since: Option<u64>,
+    pub checked_revision: Option<u64>,
+}
+
 struct Request {
     prepared: Vec<Option<crate::retrieval::PreparedText>>,
     payload: Vec<u8>,
-    unchanged_since: Option<u64>,
+    guard: WriteGuard,
     reply: mpsc::Sender<Reply>,
 }
 
@@ -134,7 +142,15 @@ impl SharedStore {
     /// In addition to ordinary version checks, reject a batch if any of
     /// its keys changed after the supplied snapshot, including retractions.
     pub fn apply_if_unchanged(&self, mutations: &[Mutation], since: u64) -> Result<u64> {
-        self.submit_prepared(mutations, None, Vec::new(), Some(since))
+        self.submit_prepared(
+            mutations,
+            None,
+            Vec::new(),
+            WriteGuard {
+                since: Some(since),
+                ..Default::default()
+            },
+        )
     }
 
     pub fn apply_with_embeddings(
@@ -146,7 +162,7 @@ impl SharedStore {
     }
 
     fn submit(&self, mutations: &[Mutation], embeddings: Option<&[Option<&[f32]>]>) -> Result<u64> {
-        self.submit_prepared(mutations, embeddings, Vec::new(), None)
+        self.submit_prepared(mutations, embeddings, Vec::new(), WriteGuard::default())
     }
 
     pub(crate) fn submit_prepared(
@@ -154,13 +170,13 @@ impl SharedStore {
         mutations: &[Mutation],
         embeddings: Option<&[Option<&[f32]>]>,
         prepared: Vec<Option<crate::retrieval::PreparedText>>,
-        unchanged_since: Option<u64>,
+        guard: WriteGuard,
     ) -> Result<u64> {
         // The commit leader assigns the revision in FIFO order.
         let payload = encode_batch_with_storage(mutations, embeddings, self.inner.vector_storage)?;
         if mutations.is_empty() {
             return self.read(|store| {
-                if let Some(since) = unchanged_since
+                if let Some(since) = guard.since
                     && since > store.revision()
                 {
                     return Err(Error::Conflict(
@@ -180,7 +196,7 @@ impl SharedStore {
             let mut queue = self.inner.queue.lock().unwrap();
             queue.pending.push_back(Request {
                 payload,
-                unchanged_since,
+                guard,
                 reply,
                 prepared,
             });
@@ -391,7 +407,7 @@ impl SharedStore {
             .ok_or(Error::RecoveryRequired)
     }
 
-    #[cfg(feature = "engine")]
+    #[cfg(all(feature = "engine", test))]
     pub(crate) fn retrieval_with_heads(
         &self,
     ) -> Result<(
@@ -566,11 +582,23 @@ impl Layout<'_> {
 fn commit_group(store: &mut Store, group: Vec<Request>, publish: impl FnOnce(&Store)) {
     let mut replies = Vec::with_capacity(group.len());
     for mut request in group {
+        // This includes earlier, not yet published requests in the same group.
+        if request
+            .guard
+            .checked_revision
+            .is_some_and(|r| r != store.revision())
+        {
+            replies.push((
+                request.reply,
+                Err(Error::Conflict("duplicate check snapshot changed".into())),
+            ));
+            continue;
+        }
         let result = store.append_prepared(
             &mut request.payload,
             false,
             &mut request.prepared.iter_mut(),
-            request.unchanged_since,
+            request.guard.since,
         );
         replies.push((request.reply, result));
     }
@@ -660,7 +688,10 @@ mod tests {
             group.push(Request {
                 payload: encode_batch(batch, None).unwrap(),
                 prepared: Vec::new(),
-                unchanged_since: guards.get(i).copied().flatten(),
+                guard: WriteGuard {
+                    since: guards.get(i).copied().flatten(),
+                    ..Default::default()
+                },
                 reply,
             });
             receivers.push(receiver);

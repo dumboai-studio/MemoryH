@@ -29,12 +29,6 @@ unzip -p "$wheel" onnxruntime/ThirdPartyNotices.txt > "$out/licenses/onnxruntime
 if [[ "$ext" == so ]]; then
   unzip -p "$wheel" onnxruntime/capi/libonnxruntime_providers_shared.so > "$out/lib/libonnxruntime_providers_shared.so"
 fi
-deps=target/scann-eval/deps
-cp -L "$deps/build/libscann_core.$ext" "$out/lib/"
-for file in "$deps"/scann-core/{NOTICE,LICENSE} "$deps"/scann-core/third_party/*/LICENSE "$deps"/build/_deps/*-src/LICENSE "$deps"/build/_deps/eigen-src/COPYING.*; do
-  name="$(basename "$(dirname "$file")")"
-  cp "$file" "$out/licenses/${name%-src}-${file##*/}"
-done
 cp scripts/memoryh-server "$out/"
 cp scripts/fetch-models.sh scripts/prepare-mlx.sh scripts/model-weights.sha256 "$out/scripts/"
 if [[ "$PLATFORM" == macos-arm64 ]]; then

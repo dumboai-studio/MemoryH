@@ -8,7 +8,7 @@ export MEMORYH_MCP_TOKEN="$(openssl rand -hex 32)"
 ./memoryh-server --http 127.0.0.1:8787 --dir "$HOME/.memoryh" --namespace demo
 ```
 
-The `memoryh-server-…` archive contains the Engine binary, ONNX Runtime, ScaNN,
+The `memoryh-server-…` archive contains the Engine binary, ONNX Runtime,
 a model installer and third-party notices. The smaller `memoryh-mcp-…` archive
 runs the same HTTP API in keyword-only Store mode. Both support stdio MCP when
 started without `--http`. Only one process can own a data directory.
@@ -171,8 +171,6 @@ Python runs inference in the extension process without `mlx`, `mlx-lm`
 or a worker process. For standalone use set `MEMORYH_QUERY_PLANNING=0` and
 `MEMORYH_DERIVED_VIEWS=0` when no generation service is configured.
 For ONNX roles, set `ONNX_RUNTIME_LIB` to the ONNX Runtime library.
-For large stores, build ScaNN with `bash scripts/build-scann.sh` or set
-`MEMORYH_SCANN_LIB` to the native library from the server archive.
 
 Without a config file or model directories, opening an engine reports an
 error. The server and Node.js SDK can still open in store mode. Existing `EngineModels::load`
@@ -213,6 +211,17 @@ finally:
 In Rust use `engine.graph(None, "", 20, &context)?`, `engine.graph(Some(node_id), "", 20, &context)?` and `engine.related(memory_id, 5, &context)?`. The same namespace, tags and time filters as search apply to **every** citation. Related originals rank by distinct shared topics and entities. Each reason includes the shared node ID and supporting original version IDs. Shared topics alone do not establish causation.
 
 Pass `next_after` as `after` with the same node and filters until it is absent. Limits range from 1 to 100 and exclude example nodes and the center of an expansion. Each page reports its own `revision` and `distilled_through_revision`. During catch-up, ungrouped records appear as standalone nodes. With `MEMORYH_DERIVED_VIEWS=0` only originals are available and `related` returns an empty list. Topic and entity links require summaries from the configured distiller.
+
+### Review a possible duplicate
+
+On a new key, `remember` checks active originals in the effective namespace. An identical body returns `duplicate` with the existing key and version. Engine mode also screens up to 12 vector matches and reranks them without a generation model. Calibrated rankers require cosine similarity of at least 0.80 and a log-odds score of at least 1.0. Other rankers order matches with cosine similarity of at least 0.92. These are heuristics.
+
+A `similar_found` response lists up to three candidates. Both `duplicate` and `similar_found` report `written: false`. Check the body and ID of each candidate before deciding how to proceed.
+
+- Reuse an existing record, or edit its key with its current ID as `expected_id` and a fresh `request_id`.
+- To keep both facts, repeat the original call with the same arguments and pass `confirmation_token` as `confirm_distinct`. If the candidate versions changed, review the new result. An expired token cannot authorize an update.
+
+Existing keys retain their metadata and version checks. Raw writes and bulk imports are unchanged.
 
 ## Connect both clients
 
@@ -280,8 +289,7 @@ cargo build --locked --release -p memoryh-server
 cargo build --locked --release -p memoryh-server --features engine
 ```
 
-For a release build, run `bash scripts/build-scann.sh` with uv available,
-build the Engine binary above, then run the command below with
+For a release build, build the Engine binary above, then run the command below with
 `PLATFORM=macos-arm64` or `PLATFORM=linux-x86_64` on a matching host.
 The packaging script verifies the runtime, unpacks the archive and uses a
 Python standard-library client to test MCP and REST together.

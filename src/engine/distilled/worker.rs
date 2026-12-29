@@ -1,7 +1,6 @@
 use super::{DistilledMeta, Snapshot, Summary};
 use crate::engine::splitter::atoms::WindowAtoms;
 use crate::engine::{EngineModels, bind_model, evidence::turn};
-use crate::retrieval::scann::{ScannBase, ScannLibrary};
 use crate::{Error, Memory, Mutation, Options, Record, Result, RevisionCursor, SharedStore, Store};
 use serde::Serialize;
 use std::{
@@ -688,11 +687,6 @@ impl State {
         self.resume = None;
         self.cursor = end;
         self.snapshot.through_revision = end.revision();
-        self.snapshot.base = Arc::new(
-            self.snapshot
-                .base
-                .updated(worker.library, &self.snapshot.index)?,
-        );
         *worker.published.write().unwrap() = self.snapshot.clone();
         Ok(())
     }
@@ -702,7 +696,6 @@ struct Worker<'a> {
     dir: &'a Path,
     source: &'a SharedStore,
     models: &'a EngineModels,
-    library: &'a Arc<ScannLibrary>,
     stop: &'a AtomicBool,
     repairs: &'a Mutex<Repairs>,
     published: &'a RwLock<Snapshot>,
@@ -883,7 +876,6 @@ impl Distiller {
         dir: &Path,
         source: SharedStore,
         models: EngineModels,
-        library: Arc<ScannLibrary>,
     ) -> Result<Self> {
         let dir = dir.canonicalize()?;
         let (tx, rx) = mpsc::sync_channel(1);
@@ -902,7 +894,6 @@ impl Distiller {
                     dir: &dir,
                     source: &source,
                     models: &models,
-                    library: &library,
                     stop: &stopping,
                     repairs: &pending,
                     published: &state,
@@ -925,7 +916,7 @@ impl Distiller {
                     retry = false;
                     let result = (|| {
                         if active.is_none() {
-                            let mut loaded = State::open(
+                            let loaded = State::open(
                                 &dir,
                                 &source,
                                 models.encoder.marker(),
@@ -933,9 +924,6 @@ impl Distiller {
                                 models.card_tokenizer.as_ref(),
                                 models.graph,
                             )?;
-                            *state.write().unwrap() = loaded.snapshot.clone();
-                            loaded.snapshot.base =
-                                Arc::new(ScannBase::build(&library, &loaded.snapshot.index)?);
                             *state.write().unwrap() = loaded.snapshot.clone();
                             active = Some(loaded);
                         }

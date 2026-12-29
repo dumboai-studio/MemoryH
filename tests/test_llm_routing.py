@@ -233,6 +233,81 @@ class HostInferenceTest(unittest.TestCase):
                 engine.close()
 
     @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
+    def test_cross_key_review_rechecks_versions_and_replays_confirmed_create(self):
+        import memoryh_store
+
+        if not hasattr(memoryh_store, "MemoryEngine"):
+            self.skipTest("requires the engine feature")
+        encoded, ranked = [], []
+
+        def encode(req):
+            encoded.extend(req["texts"])
+            return [[1.] + [0.] * 31 for _ in req["texts"]]
+
+        def rank(req):
+            ranked.extend(req["pairs"])
+            return [0.01 if q == "unrelated" else 0.99 for q, _ in req["pairs"]]
+
+        callbacks = {"embedding": ("remote_api", encode), "rerank": ("remote_api", rank)}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "MEMORYH_DERIVED_VIEWS": "0"
+        }, clear=True):
+            def open_engine():
+                return memoryh_store.MemoryEngine(tmp, tmp, tmp, tmp, callbacks=callbacks,
+                                                 embedding_space="review-v1", embedding_dimension=32,
+                                                 rerank_family="probability")
+
+            engine = open_engine()
+            args = dict(key="platform", body="Minimum iOS is now 17", namespace="work", request_id="ios")
+            try:
+                engine.remember("hidden", "Minimum iOS is now 17", namespace="private")
+                first = engine.remember("ios", "Minimum iOS is 16", namespace="work")
+                encoded.clear()
+                duplicate = engine.remember("clone", "Minimum iOS is 16", namespace="work")
+                self.assertEqual((duplicate["status"], duplicate["id"]), ("duplicate", first["id"]))
+                self.assertFalse(encoded)
+                found = engine.remember(**args)
+                self.assertEqual(found["status"], "similar_found")
+                self.assertFalse(found["written"])
+                self.assertEqual(found["candidates"], [dict(key="ios", body="Minimum iOS is 16",
+                                                             id=first["id"], revision=2)])
+                self.assertEqual(engine.history("platform"), [])
+                token = found["confirmation_token"]
+                other = dict(args, key="alternative", request_id="other")
+                self.assertEqual(engine.remember(**other, confirm_distinct=token)["status"], "similar_found")
+                with self.assertRaises(ValueError):
+                    engine.remember(**dict(args, tags=["changed"]), confirm_distinct=token)
+                with self.assertRaises(ValueError):
+                    engine.remember("ios", "overwrite", namespace="work", confirm_distinct=token)
+                updated = engine.remember("ios", "Minimum iOS is 16.1", namespace="work",
+                                          expected_id=first["id"])
+                refreshed = engine.remember(**args, confirm_distinct=token)
+                self.assertEqual(refreshed["status"], "similar_found")
+                self.assertNotEqual(refreshed["confirmation_token"], token)
+                self.assertEqual(refreshed["candidates"][0]["id"], updated["id"])
+                self.assertEqual(engine.history("platform"), [])
+                confirmed = dict(args, confirm_distinct=refreshed["confirmation_token"])
+                created = engine.remember(**confirmed)
+                self.assertEqual(created["status"], "created")
+                self.assertEqual(engine.history("ios")[-1][1], updated["id"])
+                self.assertEqual(engine.remember("other", "unrelated", namespace="work")["status"], "created")
+                self.assertEqual(encoded.count("unrelated"), 1)
+                engine.retract("platform", created["id"])
+            finally:
+                engine.close()
+            encoded.clear()
+            ranked.clear()
+            engine = open_engine()
+            try:
+                replay = engine.remember(**confirmed)
+                self.assertEqual(replay["id"], created["id"])
+                self.assertTrue(replay["replayed"])
+                self.assertFalse(replay["active"])
+                self.assertFalse(encoded or ranked)
+            finally:
+                engine.close()
+
+    @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
     def test_only_earlier_writes_can_supply_a_missing_guard(self):
         import memoryh_store
 
@@ -412,7 +487,7 @@ class HostInferenceTest(unittest.TestCase):
             finally:
                 engine.close()
 
-    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension, ScaNN and tokenizers")
+    @unittest.skipUnless(os.environ.get("MEMORYH_TEST_GGML_DIR"), "requires the Python extension and tokenizers")
     def test_host_inference_with_only_tokenizers(self):
         from memoryh_store import FP16_MARKER, MemoryEngine
 

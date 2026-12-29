@@ -2,7 +2,7 @@
 
 Choose the archive for your platform and verify its SHA-256 checksum.
 
-- **memoryh-server** includes the engine, ONNX Runtime and ScaNN. Run
+- **memoryh-server** includes the engine and ONNX Runtime. Run
   `./memoryh-server setup` once to fetch Qwen3 and MiniLM weights, then
   `./memoryh-server --http 127.0.0.1:8787 --dir ~/.memoryh --namespace demo`.
   On Apple Silicon (macOS 15+), MLX runs in the Engine process without Python.

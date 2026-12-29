@@ -8,9 +8,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'native/mlx/**'
-      - 'native/scann/**'
       - 'scripts/build-mlx.sh'
-      - 'scripts/build-scann.sh'
       - 'scripts/fetch-models.sh'
       - 'scripts/prepare-mlx.sh'
       - 'scripts/model-weights.sha256'
@@ -37,16 +35,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Build the Apple Silicon MLX adapter and ScaNN core
+      - name: Build the Apple Silicon MLX adapter
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         working-directory: node
-        env:
-          MEMORYH_BUILD_JOBS: 2
-        run: |
-          python3 -m venv "$RUNNER_TEMP/scann-build"
-          source "$RUNNER_TEMP/scann-build/bin/activate"
-          python -m pip install uv==0.13.7
-          npm run build:runtime
+        run: npm run build:runtime
       - name: Build and test the native module
         working-directory: node
         env:
@@ -91,7 +83,6 @@ jobs:
           runtime=node_modules/@dumbo-ai/memoryh/native/darwin-arm64
           (cd "$runtime" && sha256sum -c SHA256SUMS)
           test -s "$runtime/lib/libmemoryh-mlx-ffi.dylib"
-          test -s "$runtime/lib/libscann_core.dylib"
           test ! -e "$runtime/scripts/build-mlx.sh"
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
