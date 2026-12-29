@@ -2478,3 +2478,71 @@ fn remember_review_uses_live_versions_and_never_overwrites_a_competing_create() 
     assert_eq!(save(&second).unwrap()["id"], created["id"]);
     Ok(())
 }
+
+#[test]
+fn empty_scope_skips_inference_even_with_overlapping_exclusions() -> Result<()> {
+    use memoryh::{MemoryFilter, TaggedContext, engine::EvidenceMode};
+    let dir = tempdir()?;
+    let calls = Arc::default();
+    let engine = MemoryEngine::open(
+        dir.path(),
+        Options::default(),
+        models(dir.path(), Arc::clone(&calls))?,
+    )?;
+    let lookup = |namespace: Option<&str>, tags: &[&str], time, exclude| {
+        let context = QueryContext {
+            filter: MemoryFilter {
+                namespace: namespace.map(str::to_owned),
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+            },
+            as_of_ms: time,
+            ..Default::default()
+        };
+        engine.retrieve_with_tagged_context(
+            "missing",
+            Some(3),
+            &context,
+            EvidenceMode::Hybrid,
+            TaggedContext {
+                recent: &[("preference", 1)],
+                exclude_tag: exclude,
+            },
+        )
+    };
+    assert!(lookup(None, &[], None, None)?.0.records.is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+    engine.apply(&[
+        Mutation::Put(mem("public", "tea").with_metadata(MemoryMeta {
+            tags: vec!["preference".into()],
+            timestamp_ms: Some(5),
+            ..Default::default()
+        })),
+        Mutation::Put(mem("other", "coffee").with_metadata(MemoryMeta {
+            namespace: Some("team".into()),
+            tags: vec!["preference".into(), "work".into()],
+            timestamp_ms: Some(8),
+            ..Default::default()
+        })),
+    ])?;
+    calls.lock().unwrap().clear();
+    for (ns, tags, cutoff, exclude) in [
+        (Some("unknown"), vec![], None, None),
+        (None, vec!["work"], None, None),
+        (None, vec![], None, Some("preference")),
+        (Some("team"), vec!["work"], None, Some("preference")),
+        (Some("team"), vec![], Some(7), None),
+        (None, vec![], Some(4), None),
+    ] {
+        let (p, extra) = lookup(ns, &tags, cutoff, exclude)?;
+        assert!(p.records.is_empty() && extra.is_empty());
+        assert_eq!(p.recall_lanes.len(), 1);
+        assert!(p.recall_lanes[0].keyword.is_empty() && p.recall_lanes[0].vector.is_empty());
+        assert_eq!(p.encode, Duration::ZERO);
+        assert_eq!(p.split, Duration::ZERO);
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    let (page, _) = lookup(None, &[], Some(5), None)?;
+    assert_eq!(page.records[0].memory.id, "public");
+    assert!(!calls.lock().unwrap().is_empty());
+    Ok(())
+}

@@ -495,3 +495,149 @@ fn concurrent_distinct_creates_make_progress_without_external_retries() {
     });
     assert_eq!(service.revision().unwrap(), WRITERS as u64);
 }
+
+#[test]
+fn raw_batch_preserves_cas_inheritance_and_order_on_one_durable_revision() {
+    let (dir, s) = test_service(Some("team"));
+    let batch = json!({"mutations":[
+        {"op":"put","key":"prefs.locale","id":"one","body":"en","source":"host","tags":["ui"]},
+        {"op":"replace","key":"prefs.locale","id":"two","expected_id":"one","body":"zh"},
+        {"op":"put","key":"scratch","id":"old","body":"short-lived"},
+        {"op":"retract","key":"scratch","expected_id":"old"},
+        {"op":"put","key":"scratch","body":"private","namespace":null},
+        {"op":"put","key":"work","body":"zh","tags":["ui"]}
+    ]});
+    let reply = run(&s, Operation::Apply, batch);
+    let results = reply["results"].as_array().unwrap();
+    assert_eq!(results.len(), 6);
+    assert_eq!(reply["revision"], 1);
+    assert!(results.iter().all(|v| v["revision"] == 1));
+    assert_eq!(results[0]["status"], "committed");
+    assert_eq!(results[1]["supersedes"], "one");
+    assert_eq!(results[3]["retracted_id"], "old");
+    assert_eq!(s.store().unwrap().data_syncs().unwrap(), 1);
+    drop(s);
+    let s = MemoryService::from_store(Store::open(dir.path(), Options::default()).unwrap())
+        .with_namespace(Some("team".into()));
+    let first = run(&s, Operation::List, json!({"limit":1,"tags":["ui"]}));
+    assert_eq!(first["records"][0]["id"], "two");
+    assert_eq!(first["records"][0]["source"], "host");
+    assert_eq!(
+        first["records"][0]["meta"]["tags"],
+        json!(["ui", "preference"])
+    );
+    assert_eq!(first["next_after"], "prefs.locale");
+    let last = run(
+        &s,
+        Operation::List,
+        json!({"after":first["next_after"],"tags":["ui"]}),
+    );
+    assert_eq!(last["records"][0]["key"], "work");
+    assert_eq!(last["next_after"], Value::Null);
+    let unnamed = run(&s, Operation::List, json!({"namespace":null}));
+    assert_eq!(unnamed["records"][0]["id"], results[4]["id"]);
+    let old = run(&s, Operation::Get, json!({"id":"one"}));
+    assert_eq!(old["record"]["body"], "en");
+    let update = run(
+        &s,
+        Operation::Apply,
+        json!({"mutations":[
+            {"op":"replace","key":"prefs.locale","expected_id":"two","body":"fr"},
+            {"op":"retract","key":"work","expected_id":results[5]["id"]}
+        ]}),
+    );
+    assert_eq!(update["revision"], 2);
+    let page = run(&s, Operation::List, json!({"tags":["preference"]}));
+    assert_eq!(page["records"][0]["body"], "fr");
+    assert_eq!(page["records"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn invalid_or_conflicting_raw_batches_never_publish_a_prefix() {
+    let (_dir, s) = test_service(None);
+    run(
+        &s,
+        Operation::Put,
+        json!({"key":"active","id":"v1","body":"original"}),
+    );
+    let put = json!({"op":"put","key":"new","id":"fresh","body":"first"});
+    for bad in [
+        json!({"mutations":[]}),
+        json!({"mutations":vec![put.clone(); MAX_MUTATIONS + 1]}),
+        json!({"mutations":[put],"request_id":null}),
+        json!({"mutations":[put,null]}),
+        json!({"mutations":[put,{"op":"remember","body":"second","key":"active"}]}),
+        json!({"mutations":[put,{"op":"put","body":"new","key":"x","namespce":null}]}),
+        json!({"mutations":[put,{"op":"put","body":"secret","key":"__derived__/x"}]}),
+        json!({"mutations":[put,{"op":"replace","body":"new","key":"active","expected_id":"stale"}]}),
+        json!({"mutations":[put,{"op":"retract","key":"active","expected_id":"stale"}]}),
+        json!({"mutations":[put,{"op":"put","id":"v1","body":"new","key":"x"}]}),
+        json!({"mutations":[put,put]}),
+    ] {
+        assert!(try_run(&s, Operation::Apply, bad.clone()).is_err(), "{bad}");
+        assert_eq!(s.revision().unwrap(), 1);
+        assert!(s.backend.get("new").unwrap().is_none());
+        assert_eq!(s.backend.get("active").unwrap().unwrap().memory.id, "v1");
+    }
+    for bad in [
+        json!({"limit":0}),
+        json!({"limit":101}),
+        json!({"after":7}),
+        json!({"tag":"x"}),
+    ] {
+        assert!(try_run(&s, Operation::List, bad).is_err());
+    }
+}
+
+#[test]
+fn competing_full_batches_publish_only_the_winners_rows() {
+    let (dir, service) = test_service(None);
+    run(
+        &service,
+        Operation::Put,
+        json!({"key":"guard","id":"v0","body":"open"}),
+    );
+    let start = std::sync::Barrier::new(2);
+    let compete = |owner: &str| {
+        let mut writes: Vec<_> = (0..MAX_MUTATIONS - 1)
+            .map(|i| {
+                json!({
+                    "op":"put", "key":format!("{owner}.{i:03}"), "body":owner
+                })
+            })
+            .collect();
+        writes.push(json!({"op":"replace","key":"guard","body":owner,"expected_id":"v0"}));
+        start.wait();
+        try_run(&service, Operation::Apply, json!({"mutations":writes}))
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| compete("left"));
+        let right = compete("right");
+        (left.join().unwrap(), right)
+    });
+    let (owner, reply) = match (left, right) {
+        (Ok(v), Err(ServiceError::Engine(crate::Error::Conflict(_)))) => ("left", v),
+        (Err(ServiceError::Engine(crate::Error::Conflict(_))), Ok(v)) => ("right", v),
+        other => panic!("expected exactly one commit, got {other:?}"),
+    };
+    assert_eq!(reply["results"].as_array().unwrap().len(), MAX_MUTATIONS);
+    assert_eq!(reply["revision"], 2);
+    drop(service);
+    let reopened = MemoryService::from_store(Store::open(dir.path(), Options::default()).unwrap());
+    let page = run(&reopened, Operation::List, json!({"limit":100}));
+    let rest = run(
+        &reopened,
+        Operation::List,
+        json!({"after":page["next_after"]}),
+    );
+    let rows = page["records"].as_array().unwrap();
+    assert_eq!(rows.len(), 100);
+    let more = rest["records"].as_array().unwrap();
+    assert_eq!(rows.len() + more.len(), MAX_MUTATIONS);
+    assert!(
+        rows.iter()
+            .chain(more)
+            .all(|r| r["body"] == owner && r["revision"] == 2)
+    );
+    assert!(rest["next_after"].is_null());
+}

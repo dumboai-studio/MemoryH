@@ -85,6 +85,8 @@ fn execute(
     };
     let operation = match (method, path) {
         (&Method::POST, "/memories") => Operation::Put,
+        (&Method::POST, "/memories/apply") => Operation::Apply,
+        (&Method::POST, "/memories/list") => Operation::List,
         (&Method::POST, "/memories/search") => Operation::Search,
         _ => {
             let Some(segment) = path.strip_prefix("/memories/") else {

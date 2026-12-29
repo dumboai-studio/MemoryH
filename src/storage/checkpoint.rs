@@ -425,7 +425,7 @@ impl Index {
         } = loaded;
         if let Some(table) = query_heads {
             self.query_heads
-                .get_or_insert_with(|| self.heads.clone())
+                .get_or_insert_with(|| self.heads.projection())
                 .seal(table);
         }
         Arc::make_mut(&mut self.retrieval).restore_segment(retrieval, retired);

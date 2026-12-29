@@ -165,7 +165,10 @@ pub(crate) struct RetrievalIndex {
     #[cfg(feature = "engine")]
     scoped_rows: Vec<(u64, u64)>,
     lexicon: im::HashMap<Arc<str>, u64>,
-    postings: im::HashMap<u64, PostingList>,
+    // Keep sparse hash-trie slots small. A writer copies only the lists
+    // touched by its transaction, never the other vectors in a shared node.
+    postings: im::HashMap<u64, Arc<PostingList>>,
+    body_scores: block_max::BodyScores,
     names: numbers::DocNames,
     logical_prefixes: im::HashMap<u64, Arc<str>>,
     next_doc: u64,
@@ -256,6 +259,7 @@ struct PostingList {
     live: usize,
     term: Arc<str>,
     hits: im::Vector<Posting>,
+    tail_bounds: std::sync::OnceLock<Arc<Vec<block_max::Bounds>>>,
 }
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -322,6 +326,7 @@ impl RetrievalIndex {
             user,
         } = prepared;
         let number = self.next_doc;
+        self.body_scores.clear();
         self.next_doc += 1;
 
         #[cfg(feature = "engine")]
@@ -341,19 +346,21 @@ impl RetrievalIndex {
                     self.lexicon.insert(term.clone(), term_id);
                     self.postings.insert(
                         term_id,
-                        PostingList {
+                        Arc::new(PostingList {
                             term,
                             frozen: None,
                             live: 0,
                             hits: Default::default(),
-                        },
+                            tail_bounds: Default::default(),
+                        }),
                     );
                     term_id
                 }
             };
             // A single log frame is limited to 64 MiB, bounding term counts and length.
-            let list = self.postings.get_mut(&term_id).unwrap();
+            let list = Arc::make_mut(self.postings.get_mut(&term_id).unwrap());
             list.live += 1;
+            list.tail_bounds.take();
             list.hits.push_back(Posting {
                 doc: number,
                 frequency,
@@ -593,6 +600,7 @@ impl RetrievalIndex {
                 document.terms.to_vec(),
             );
             self.documents.remove(id);
+            self.body_scores.clear();
             self.count -= 1;
             self.facets.remove(number, vector, len);
             self.times.remove(number);
@@ -613,8 +621,10 @@ impl RetrievalIndex {
             self.names.remove(&number);
             self.logical_prefixes.remove(&number);
             for term in &terms {
-                let list = self.postings.get_mut(term).expect("indexed document term");
+                let list =
+                    Arc::make_mut(self.postings.get_mut(term).expect("indexed document term"));
                 if let Ok(at) = list.hits.binary_search_by_key(&number, |p| p.doc) {
+                    list.tail_bounds.take();
                     list.hits.remove(at);
                 }
                 list.live -= 1;
@@ -756,7 +766,7 @@ impl RetrievalIndex {
                 continue;
             }
             let term_id = self.lexicon.get(term);
-            let postings = term_id.map(|id| &self.postings[id]);
+            let postings = term_id.map(|id| self.postings[id].as_ref());
             if let Some(list) = postings {
                 for run in std::iter::successors(list.frozen.as_deref(), |r| r.previous.as_deref())
                 {
@@ -783,12 +793,16 @@ impl RetrievalIndex {
             query_terms.iter().any(|t| t.live() > docs.len() * 32)
         }) {
             block_max::score_selected(&query_terms, docs, average_len)
-        } else if query_terms.iter().any(|t| {
-            t.body
-                .and_then(|p| p.frozen.as_ref())
-                .is_some_and(|r| r.total >= 2048)
-        }) {
-            block_max::search(self, &query_terms, limit, average_len, scope)
+        } else if query_terms.iter().any(|t| t.live() >= 2048)
+            || block_max::use_dense(self, &query_terms, scope)
+        {
+            return Ok(block_max::search(
+                self,
+                &query_terms,
+                limit,
+                average_len,
+                scope,
+            ));
         } else {
             let mut scores = HashMap::new();
             for block_max::Term {
@@ -829,16 +843,16 @@ impl RetrievalIndex {
             by_number.select_nth_unstable_by(limit - 1, |a, b| b.1.total_cmp(&a.1));
             let cutoff = by_number[limit - 1].1;
             if by_number[limit..].iter().any(|&(_, score)| score == cutoff) {
-                let tied: HashSet<_> = by_number
-                    .iter()
-                    .filter(|p| p.1 == cutoff)
-                    .map(|p| p.0)
-                    .collect();
-                by_number.retain(|p| p.1 > cutoff);
-                let needed = limit - by_number.len();
-                let mut ties: Vec<_> = tied.into_iter().collect();
-                ties.sort_unstable_by(|a, b| self.names[a].cmp(&self.names[b]));
-                by_number.extend(ties.into_iter().take(needed).map(|n| (n, cutoff)));
+                // Resolve each tied ID once and select just the needed
+                // prefix instead of sorting the entire boundary group.
+                return Ok(top_scores(
+                    by_number
+                        .into_iter()
+                        .filter(|&(_, s)| s >= cutoff)
+                        .map(|(n, s)| (&self.names[&n], s))
+                        .collect(),
+                    limit,
+                ));
             } else {
                 by_number.truncate(limit);
             }

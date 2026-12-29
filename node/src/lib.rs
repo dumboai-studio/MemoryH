@@ -105,6 +105,8 @@ impl Task for Open {
 #[serde(deny_unknown_fields)]
 struct Page {
     namespace: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
     after: Option<String>,
     limit: Option<usize>,
 }
@@ -176,8 +178,9 @@ impl<'env> ScopedTask<'env> for Work {
             Command::Execute(op, args) => memory.execute(*op, args),
             Command::Graph(args) => memory.graph(args),
             Command::Related(args) => memory.related(args),
-            Command::List(page) => memory.list_memories(
+            Command::List(page) => memory.list_memories_with_tags(
                 page.namespace.clone(),
+                page.tags.clone(),
                 page.after.as_deref().unwrap_or(""),
                 page.limit.unwrap_or(50),
             ),

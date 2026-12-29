@@ -70,7 +70,21 @@ def exercise(port):
     for result in (request("GET", "/memories"), request("POST", "/memories/search", query),
                    tool("search", **query), tool("recall", **query)):
         assert [r["key"] for r in result["records"]] == ["a"], result
-    print("Engine MCP + REST smoke passed (auth, pagination, versions, search, retraction)")
+    batch = request("POST", "/memories/apply", {"mutations": [
+        {"op": "put", "key": "x", "id": "x1", "body": "The hallway is red.", "tags": ["room"]},
+        {"op": "put", "key": "y", "id": "y1", "body": "The kitchen is yellow.", "tags": ["room"]},
+    ]})
+    assert [r["revision"] for r in batch["results"]] == [batch["revision"]] * 2
+    edits = [{"op": "replace", "key": "x", "expected_id": "x1", "body": "The hallway is blue."},
+             {"op": "retract", "key": "y", "expected_id": "y1"}]
+    request("POST", "/memories/apply", {"mutations": [edits[0], dict(edits[1], expected_id="stale")]}, 409)
+    assert [r["id"] for r in tool("list", tags=["room"])["records"]] == ["x1", "y1"]
+    reply = tool("apply", mutations=edits)
+    active = request("POST", "/memories/list", {"tags": ["room"]})["records"]
+    assert [r["id"] for r in active] == [reply["results"][0]["id"]]
+    assert tool("search", query="What color is the hallway?", tags=["room"])["records"][0]["body"] == edits[0]["body"]
+    assert not tool("search", query="What color is the hallway?", namespace="new")["records"]
+    print("Engine MCP + REST smoke passed (auth, pagination, versions, search, retraction, atomic writes)")
 
 
 with tempfile.TemporaryDirectory() as home:

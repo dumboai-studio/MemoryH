@@ -208,6 +208,8 @@ fn mcp_lifecycle_mvcc_filter_audit_and_compact() {
             "memory_get",
             "memory_audit",
             "memory_compact",
+            "memory_list",
+            "memory_apply",
         ]
     );
 

@@ -562,6 +562,31 @@ impl MemoryEngine {
             side.exclude_tag(tag);
         }
         let snapshot = snapshot.for_query(context, tagged.exclude_tag);
+        // No visible original can supply evidence, including for derived
+        // cards. An empty scope must work even when inference is offline.
+        if !snapshot.has_matches(&context.filter) {
+            let variants: Vec<_> = crate::query_variants(question)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let recall_lanes = variants
+                .iter()
+                .map(|_| VariantRecall {
+                    vector: Vec::new(),
+                    keyword: Vec::new(),
+                })
+                .collect();
+            return Ok((
+                SearchProfile {
+                    evidence_mode: mode,
+                    distilled_through_revision: side.through_revision,
+                    variants,
+                    recall_lanes,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ));
+        }
         side.restrict_time(context, &snapshot);
         let read = distilled::ReadSnapshot {
             distiller: self.distilled.as_deref(),

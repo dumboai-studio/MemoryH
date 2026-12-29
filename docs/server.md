@@ -239,15 +239,17 @@ and any authenticated client can read or edit a known key.
 | Method and path | Request | Result |
 | --- | --- | --- |
 | GET /memories | Query parameters `namespace`, `limit` (1–100, default 50), `after` | Active `records` sorted by key and `next_after` |
+| POST /memories/list | JSON with optional `namespace`, `tags`, `limit`, `after` | Same page format, restricted to records carrying all requested tags |
 | GET /memories/{key} | | `found` and current `record` |
 | GET /memories/{key}/history | | `versions` including prior records and retraction events, oldest first |
 | POST /memories | `key`, `body`, optional metadata | 201 with the new `id` and `revision` |
+| POST /memories/apply | `mutations` array with 1–128 raw writes | 200 with one `revision` and ordered `results` |
 | PUT /memories/{key} | `expected_id`, `body`, optional metadata | New `id`, `revision` and `supersedes` |
 | DELETE /memories/{key} | `expected_id` | Retraction and `revision` |
 | POST /memories/search | `query`, optional `namespace`, `tags`, `top_k` (1–50) | Ranked `records` using the same search as MCP |
 
 Pass `next_after` as the URL-encoded `after` on the next request, keeping
-the namespace fixed. Stop at null. Each page reflects the current store.
+the namespace and tags fixed. Stop at null. Each page reflects the current store.
 Omitting `namespace` uses the server default. Use `?namespace=` on a list or
 `"namespace": null` in JSON to select the unnamed namespace.
 List, read and history use the stored data without calling either model.
@@ -259,6 +261,42 @@ Reread the record before deciding whether to retry. A missing active record
 returns 404, including after retraction. Its history remains available.
 Invalid arguments return 400, missing or invalid bearer tokens return 401,
 and writes to a read-only store return 403.
+
+The HTTP server processes up to 16 requests concurrently. After header and
+authentication checks, up to 256 additional requests can wait for up to
+250 ms before body collection. When that queue fills or the wait expires,
+the server returns 503 with `Retry-After: 1` before executing the operation.
+
+### Commit related changes together
+
+Send a JSON body like this to `POST /memories/apply` or use it as the
+arguments to the MCP tool `memory_apply`.
+
+```json
+{
+  "mutations": [
+    {"op":"put","key":"plan.date","body":"Friday","tags":["release"]},
+    {"op":"put","key":"plan.owner","body":"Lin","tags":["release"]}
+  ]
+}
+```
+
+Each item accepts the fields of the corresponding `put`, `replace` or
+`retract` tool. All writes commit together in input order. A conflict or
+validation failure leaves the entire batch unapplied. To edit a key twice
+in a batch, give the first write an explicit `id` and use it as the next
+`expected_id`. Each result includes the shared revision. The HTTP body
+limit of 2 MiB still applies to the whole request.
+
+Use `db.apply({ mutations })` in Node.js or `engine.apply_mutations(mutations)`
+in Python. Both accept the same list of raw operations. Different keys can
+have identical bodies. If a connection drops before you receive the result,
+check the affected keys and their histories before resubmitting. For
+duplicate screening and `request_id` retries use `remember` for one fact at a time.
+
+To browse the example records, send `{"tags":["release"],"limit":20}` to
+`POST /memories/list` or MCP `memory_list`. In Python call
+`engine.list_memories(tags=["release"], limit=20)`.
 
 ## Example
 

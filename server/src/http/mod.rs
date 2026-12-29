@@ -30,6 +30,8 @@ use super::{SERVER_NAME, Server};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 16;
+const MAX_WAITING: usize = 256;
+const ADMISSION_TIMEOUT: Duration = Duration::from_millis(250);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct Config {
@@ -81,6 +83,7 @@ impl Config {
                     hosts: allowed_hosts(local),
                     port_80: local.port() == 80,
                     capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+                    waiting: Semaphore::new(MAX_WAITING),
                 });
                 let app = Router::new().fallback(endpoint).with_state(state);
                 eprintln!("{SERVER_NAME} listening on http://{local}/mcp (auth={auth})");
@@ -131,6 +134,7 @@ struct Service {
     port_80: bool,
     token: Option<String>,
     capacity: Arc<Semaphore>,
+    waiting: Semaphore,
 }
 
 // Treat repeated or non-ASCII routing/auth headers as invalid, never as absent.
@@ -171,6 +175,19 @@ fn same_http_origin(origin: &str, host: &str, port_80: bool) -> bool {
 }
 
 impl Service {
+    // Let brief bursts drain in FIFO order. Wait before collecting a body
+    // or scheduling a worker, with independent bounds on queue size and age.
+    async fn admit(&self) -> Option<OwnedSemaphorePermit> {
+        if let Ok(permit) = self.capacity.clone().try_acquire_owned() {
+            return Some(permit);
+        }
+        let _slot = self.waiting.try_acquire().ok()?;
+        tokio::time::timeout(ADMISSION_TIMEOUT, self.capacity.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()
+    }
+
     fn local(&self, headers: &HeaderMap) -> bool {
         let Some(host) = single(headers, "host") else {
             return false;
@@ -298,7 +315,7 @@ async fn endpoint(State(service): State<Arc<Service>>, request: Request) -> Resp
     if !accepts_json(headers) {
         return Status::NOT_ACCEPTABLE.into_response();
     }
-    let Ok(permit) = service.capacity.clone().try_acquire_owned() else {
+    let Some(permit) = service.admit().await else {
         return (Status::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response();
     };
     let bytes = match tokio::time::timeout(Duration::from_secs(15), to_bytes(body, MAX_BODY)).await
@@ -373,6 +390,7 @@ async fn stalled_bodies_keep_capacity_until_disconnect_or_write_timeout() {
             hosts: vec![addr.to_string(), format!("localhost:{}", addr.port())],
             port_80: addr.port() == 80,
             capacity: capacity.clone(),
+            waiting: Semaphore::new(MAX_WAITING),
         }));
     let listener = transport::Listener {
         socket,
@@ -421,6 +439,42 @@ mod unit_tests {
     use super::*;
     use crate::protocol;
     use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn admission_is_bounded_and_cancelled_waiters_release_their_slots() {
+        let (_dir, server) = super::super::tests::test_server(None);
+        let service = Service {
+            server,
+            token: None,
+            hosts: vec![],
+            port_80: false,
+            capacity: Arc::new(Semaphore::new(1)),
+            waiting: Semaphore::new(1),
+        };
+        let active = service.admit().await.unwrap();
+        for cancel in [true, false] {
+            let mut waiting = Box::pin(service.admit());
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("a second worker was admitted"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(service.waiting.available_permits(), 0);
+            assert!(service.admit().await.is_none());
+            if cancel {
+                drop(waiting);
+                assert_eq!(service.waiting.available_permits(), 1);
+            } else {
+                drop(active);
+                let admitted = waiting.await.unwrap();
+                assert_eq!(service.waiting.available_permits(), 1);
+                assert_eq!(service.capacity.available_permits(), 0);
+                drop(admitted);
+                break;
+            }
+        }
+        assert_eq!(service.capacity.available_permits(), 1);
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -577,6 +631,7 @@ mod unit_tests {
                     hosts: allowed_hosts(parsed),
                     port_80: parsed.port() == 80,
                     capacity: Arc::new(Semaphore::new(1)),
+                    waiting: Semaphore::new(MAX_WAITING),
                 },
             )
         };

@@ -6,7 +6,7 @@ use super::{
     log::Location,
 };
 use crate::{Error, Result, Version};
-use std::sync::Arc;
+use std::{cmp::Reverse, collections::BinaryHeap, ops::Bound, sync::Arc};
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -124,6 +124,21 @@ impl Table {
             )
         })
     }
+    fn candidates_after<'a>(
+        &'a self,
+        after: &str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
+        let rows = self.rows.as_slice();
+        let start = rows.partition_point(|r| self.text(r.key) <= after);
+        // The sort is stable even for repeated edits in the same commit.
+        // Only the last edit to a key in this run can still be active.
+        rows[start..]
+            .chunk_by(|a, b| self.text(a.key) == self.text(b.key))
+            .filter_map(|edits| {
+                let r = edits.last()?;
+                (r.segment != 0).then(|| (self.text(r.key), self.text(r.id)))
+            })
+    }
     fn versions(&self, key: &str) -> &[Row] {
         let rows = self.rows.as_slice();
         let lo = rows.partition_point(|r| self.text(r.key) < key);
@@ -238,35 +253,75 @@ impl Locations {
 
 /// Current heads borrow sealed checkpoint strings. The tail also holds tombstones
 /// so a retract never exposes a head from an earlier segment.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Heads {
-    tail: im::HashMap<String, Option<String>>,
+    // Keep point lookups hashed. The range index shares the exact same key
+    // allocation and contains only active tail entries, never tombstones.
+    tail: im::HashMap<Arc<str>, Option<Arc<str>>>,
+    active: Option<im::OrdSet<Arc<str>>>,
     tables: im::Vector<Arc<Table>>,
 }
+impl Default for Heads {
+    fn default() -> Self {
+        Self {
+            tail: Default::default(),
+            active: Some(Default::default()),
+            tables: Default::default(),
+        }
+    }
+}
 impl Heads {
-    /// Logical keys and candidate IDs. Sealed tables can include retired
-    /// versions, so the caller must check visibility in the same snapshot.
-    pub(super) fn candidates(&self) -> impl Iterator<Item = (&str, &str)> {
-        let sealed = self
-            .tables
-            .iter()
-            .flat_map(|table| table.edits())
-            .filter_map(|(key, id, _)| Some((key, id?)));
-        self.tail
-            .iter()
-            .filter_map(|(key, id)| Some((key.as_str(), id.as_deref()?)))
-            .chain(sealed)
+    /// Session coordinates are used only for point reads. Don't duplicate
+    /// the ordered directory when the first projected key arrives.
+    pub(super) fn projection(&self) -> Self {
+        Self {
+            active: None,
+            ..self.clone()
+        }
+    }
+
+    /// Seek every run to the exclusive cursor and merge only as far as
+    /// requested. Older runs can still contain superseded or retracted IDs.
+    pub(super) fn candidates_after(&self, after: &str) -> impl Iterator<Item = (&str, &str)> {
+        let tail = self
+            .active
+            .as_ref()
+            .expect("only original keys are paged")
+            .range::<_, str>((Bound::Excluded(after), Bound::Unbounded))
+            .map(|key| {
+                (
+                    key.as_ref(),
+                    self.tail[key].as_deref().expect("active tail key"),
+                )
+            });
+        type Run<'a> = Box<dyn Iterator<Item = (&'a str, &'a str)> + 'a>;
+        let mut runs: Vec<Run<'_>> = vec![Box::new(tail)];
+        for table in &self.tables {
+            runs.push(Box::new(table.candidates_after(after)));
+        }
+        let mut heap: BinaryHeap<_> = runs
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, run)| Some(Reverse((run.next()?, i))))
+            .collect();
+        std::iter::from_fn(move || {
+            let Reverse((candidate, i)) = heap.pop()?;
+            if let Some(next) = runs[i].next() {
+                heap.push(Reverse((next, i)));
+            }
+            Some(candidate)
+        })
     }
 
     pub(super) fn tail_edits(&self, locations: &Locations, revision: u64) -> Vec<Edit> {
         self.tail
             .iter()
             .map(|(key, id)| Edit {
-                key: key.clone(),
+                key: key.to_string(),
                 record: id
                     .as_deref()
                     .map(|id| locations.get(id).expect("live head location")),
-                id: id.clone(),
+                id: id.as_deref().map(str::to_owned),
                 revision,
             })
             .collect()
@@ -287,13 +342,20 @@ impl Heads {
         None
     }
     pub fn insert(&mut self, key: String, id: String) {
-        self.tail.insert(key, Some(id));
+        let key: Arc<str> = key.into();
+        if let Some(active) = &mut self.active {
+            active.insert(key.clone());
+        }
+        self.tail.insert(key, Some(id.into()));
     }
     pub fn remove(&mut self, key: &str) {
+        if let Some(active) = &mut self.active {
+            active.remove(key);
+        }
         if self.tables.is_empty() {
             self.tail.remove(key);
         } else {
-            self.tail.insert(key.to_owned(), None);
+            self.tail.insert(key.into(), None);
         }
     }
     pub(super) fn replace_prefix(&mut self, count: usize, merged: Arc<Table>) {
@@ -302,6 +364,9 @@ impl Heads {
     pub(super) fn seal(&mut self, table: Arc<Table>) {
         self.tables.push_back(table);
         self.tail.clear();
+        if let Some(active) = &mut self.active {
+            active.clear();
+        }
     }
 }
 #[cfg(test)]

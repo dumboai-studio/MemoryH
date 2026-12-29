@@ -36,6 +36,7 @@ class MemoryH {
   listMemories(args = {}) { return this.#call('list', args) }
   get(args) { return this.#call('get', args) }
   audit(args = {}) { return this.#call('audit', args) }
+  apply(args) { return this.#call('apply', args) }
   put(args) { return this.#call('put', args) }
   replace(args) { return this.#call('replace', args) }
   retract(args) { return this.#call('retract', args) }

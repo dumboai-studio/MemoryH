@@ -365,11 +365,7 @@ impl MemoryService {
         selected.extend(candidates);
         selected.truncate(top_k.min(budget as usize));
         let records = excerpts(&selected, budget as usize);
-        Ok(json!({
-            "mode": self.backend.mode_name(),
-            "count": records.len(),
-            "records": records,
-        }))
+        Ok(self.hits_json(records))
     }
 }
 

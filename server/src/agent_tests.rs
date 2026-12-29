@@ -355,7 +355,7 @@ fn modern_requests_are_stateless_and_legacy_handshake_still_works() {
     );
     request["method"] = json!("tools/list");
     let tools = send(request.clone());
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
     request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = Value::Null;
     assert_eq!(send(request.clone())["error"]["code"], -32602);
     request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
@@ -538,6 +538,7 @@ fn store_opens_model_bound_directories_read_only_even_before_the_first_vector() 
             [
                 "memory_audit",
                 "memory_get",
+                "memory_list",
                 "memory_recall",
                 "memory_search"
             ]
@@ -552,6 +553,10 @@ fn store_opens_model_bound_directories_read_only_even_before_the_first_vector() 
             ),
             ("retract", json!({"key":key, "expected_id":"original"})),
             ("compact", json!({})),
+            (
+                "apply",
+                json!({"mutations":[{"op":"put","key":"other","body":"tea"}]}),
+            ),
         ] {
             let response = tool(&s, name, args);
             assert_eq!(response["isError"], true, "{response}");

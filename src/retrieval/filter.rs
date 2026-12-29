@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemoryFilter {
     pub namespace: Option<String>,
@@ -89,6 +90,22 @@ impl Bitmap {
 
     fn page(&self, page: u64) -> u128 {
         self.pages.get(&page).copied().unwrap_or(0)
+    }
+
+    // The driving posting visits pages in increasing order. Merge similar
+    // sized bitmaps in one pass, and probe by key for sparse intersections.
+    fn scan(&self, visits: usize) -> impl FnMut(u64) -> u128 + '_ {
+        let mut pages = self.pages.iter().peekable();
+        let probe = self.pages.len() > visits.saturating_mul(2);
+        move |page| {
+            if probe {
+                return self.page(page);
+            }
+            while pages.next_if(|&(&p, _)| p < page).is_some() {}
+            pages
+                .next_if(|&(&p, _)| p == page)
+                .map_or(0, |(_, bits)| *bits)
+        }
     }
 }
 
@@ -218,6 +235,34 @@ impl SourceExclusions {
 }
 
 impl super::RetrievalIndex {
+    /// A small namespace or tag intersection may fit entirely on the
+    /// first page. In that case the caller can sort just those originals.
+    pub(crate) fn small_listing(&self, filter: &MemoryFilter, limit: usize) -> Option<Vec<String>> {
+        let docs = self.facets.sparse_docs(filter, self.count)?;
+        (docs.len() <= limit).then(|| docs.iter().map(|n| self.names[n].to_owned()).collect())
+    }
+
+    /// Test the same live intersection used for retrieval without collecting
+    /// IDs or scoring. Hidden and named sets can overlap.
+    pub(crate) fn has_matches(&self, filter: &MemoryFilter) -> bool {
+        let groups = &self.facets.docs;
+        if filter.namespace.is_none() && filter.tags.is_empty() {
+            let unnamed = self.count - groups.named.count;
+            return unnamed != 0
+                && (unnamed > groups.hidden.count
+                    || groups
+                        .hidden
+                        .page_counts(|p| !groups.named.page(p))
+                        .sum::<usize>()
+                        < unnamed);
+        }
+        let Some(posting) = groups.smallest_posting(filter) else {
+            return false;
+        };
+        (filter.tags.is_empty() && posting.count > groups.hidden.count)
+            || posting.pages.keys().any(|&p| groups.mask(p, filter) != 0)
+    }
+
     #[cfg(all(feature = "engine", test))]
     pub(super) fn user_corpus(&self) -> LexicalScope {
         let terms = self
@@ -622,12 +667,67 @@ pub(super) struct Facets {
     // Namespace-only queries can get both BM25 corpus statistics in O(1).
     namespace_terms: im::HashMap<String, usize>,
     named_terms: usize,
+    windows: OnceLock<Arc<Mutex<Windows>>>,
 }
+
+// Cache only positive intersections. A time cutoff, private exclusion or
+// hidden source must never reuse the unmasked statistics or document set.
+type Windows = lru::LruCache<MemoryFilter, Arc<Window>>;
 
 enum Documents {
     All,
     Only(Bitmap),
     Except(Bitmap),
+    Window(Arc<Window>),
+}
+
+/// A query-local intersection over nearby pages. Only positive postings
+/// enter this representation, so every set bit is live. Each page carries
+/// the number of matches before it for a compact, gap-free score array.
+pub(super) struct Window {
+    first: u64,
+    pages: Vec<(u128, usize)>,
+    count: usize,
+    terms: usize,
+}
+
+impl Window {
+    fn new(posting: &Bitmap) -> Option<Self> {
+        let first = posting.pages.get_min()?.0;
+        let last = posting.pages.get_max()?.0;
+        let size = usize::try_from(last - first + 1).ok()?;
+        // Never allocate in proportion to the lifetime document counter.
+        (size <= posting.pages.len().saturating_mul(2) && size <= 65_536).then(|| Self {
+            first,
+            pages: vec![(0, 0); size],
+            count: 0,
+            terms: 0,
+        })
+    }
+
+    pub fn page(&self, page: u64) -> (u128, usize) {
+        page.checked_sub(self.first)
+            .and_then(|i| self.pages.get(usize::try_from(i).ok()?))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn matching(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pages
+            .iter()
+            .enumerate()
+            .flat_map(move |(offset, &(mut bits, _))| {
+                let start = (self.first + offset as u64) * 128;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let doc = start + u64::from(bits.trailing_zeros());
+                    bits &= bits - 1;
+                    Some(doc)
+                })
+            })
+    }
 }
 
 /// One corpus per pinned query, shared by every lexical variant. Positive
@@ -640,6 +740,19 @@ pub(super) struct LexicalScope {
 }
 
 impl LexicalScope {
+    fn from_window(window: Arc<Window>, total: usize) -> Self {
+        if window.count == total {
+            return Self::all(total, window.terms);
+        }
+        let selected = (window.count <= (total / 64).min(256)).then(|| window.matching().collect());
+        Self {
+            count: window.count,
+            terms: window.terms,
+            selected,
+            documents: Documents::Window(window),
+        }
+    }
+
     pub fn all(count: usize, terms: usize) -> Self {
         Self {
             documents: Documents::All,
@@ -663,6 +776,13 @@ impl LexicalScope {
         }
     }
 
+    pub fn window(&self) -> Option<&Window> {
+        match &self.documents {
+            Documents::Window(w) => Some(w),
+            _ => None,
+        }
+    }
+
     pub fn restricted(&self) -> bool {
         !matches!(self.documents, Documents::All)
     }
@@ -670,6 +790,7 @@ impl LexicalScope {
         match &self.documents {
             Documents::All => u128::MAX,
             Documents::Only(bits) => bits.page(page),
+            Documents::Window(w) => w.page(page).0,
             Documents::Except(bits) => !bits.page(page),
         }
     }
@@ -735,15 +856,70 @@ impl super::RetrievalIndex {
         }
         // Intersect once from the smallest posting. A rare tag only reads
         // the lengths on its own pages, even with many hidden predecessors.
+        let cacheable = !facets.has_hidden()
+            && posting.pages.len() >= 32
+            && filter.tags.len() <= 16
+            && filter
+                .tags
+                .iter()
+                .chain(&filter.namespace)
+                .map(String::len)
+                .sum::<usize>()
+                <= 1024;
+        if cacheable
+            && let Some(cache) = facets.windows.get()
+            && let Some(window) = cache.lock().unwrap().get(filter).cloned()
+        {
+            return LexicalScope::from_window(window, self.count);
+        }
+        let visits = posting.pages.len();
+        self.names.prepare_scan(self.next_doc, visits);
+        let mut positive: Vec<_> = filter
+            .namespace
+            .iter()
+            .map(|ns| &groups.spaces[ns])
+            .chain(filter.tags.iter().map(|tag| &groups.tags[tag]))
+            .filter(|&p| !std::ptr::eq(p, posting))
+            .map(|p| p.scan(visits))
+            .collect();
+        let mut hidden = groups.hidden.scan(visits);
+        let mut named = groups.named.scan(visits);
+        let mut window = Window::new(posting);
         let mut docs = Bitmap::default();
         let mut terms = 0;
-        for &page in posting.pages.keys() {
-            let bits = groups.mask(page, filter);
+        for (&page, &initial) in &posting.pages {
+            let mut bits = initial;
+            if groups.hidden.count > 0 {
+                bits &= !hidden(page);
+            }
+            if filter.namespace.is_none() {
+                bits &= !named(page);
+            }
+            for other in &mut positive {
+                bits &= other(page);
+            }
             if bits != 0 {
+                if let Some(w) = &mut window {
+                    w.pages[(page - w.first) as usize] = (bits, docs.count);
+                } else {
+                    docs.pages.insert(page, bits);
+                }
                 docs.count += bits.count_ones() as usize;
-                docs.pages.insert(page, bits);
                 terms += self.names.terms(page, bits);
             }
+        }
+        if let Some(mut window) = window {
+            window.count = docs.count;
+            window.terms = terms;
+            let window = Arc::new(window);
+            // At most 2 MiB of bitmap pages per pinned generation.
+            if cacheable && window.pages.len() <= 2048 {
+                let cache = facets
+                    .windows
+                    .get_or_init(|| Arc::new(Mutex::new(Windows::new(32.try_into().unwrap()))));
+                cache.lock().unwrap().put(filter.clone(), window.clone());
+            }
+            return LexicalScope::from_window(window, self.count);
         }
         LexicalScope::only(docs, terms, self.count)
     }
@@ -769,6 +945,7 @@ impl Facets {
         if fields.namespace.is_none() && fields.tags.is_empty() {
             return;
         }
+        self.windows.take();
         self.docs.update_fields(n, &fields, true);
         if let Some(ns) = &fields.namespace {
             self.named_terms += len;
@@ -781,6 +958,7 @@ impl Facets {
     }
     pub fn remove(&mut self, n: u64, row: Option<u64>, len: usize) {
         if let Some(fields) = self.metadata.remove(&n) {
+            self.windows.take();
             self.docs.update_fields(n, &fields, false);
             if let Some(ns) = &fields.namespace {
                 self.named_terms -= len;
@@ -807,7 +985,6 @@ impl Facets {
 
     /// Reuse a sparse intersection for point lookups on very common terms.
     /// Stop counting as soon as the intersection would be too large.
-    #[cfg(any(feature = "engine", test))]
     pub(super) fn sparse_docs(&self, filter: &MemoryFilter, total: usize) -> Option<Vec<u64>> {
         if filter.namespace.is_none() && filter.tags.is_empty() {
             return None;

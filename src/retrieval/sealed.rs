@@ -236,6 +236,7 @@ impl RetrievalIndex {
             docs,
         } = loaded;
         self.vectors.overlay(rows);
+        self.body_scores.clear();
         self.dimension = segment.dimension;
         self.next_doc = segment.next_doc;
         self.next_term = segment.next_term;
@@ -252,15 +253,18 @@ impl RetrievalIndex {
             let list = self.postings.entry(term).or_insert_with(|| {
                 let name: Arc<str> = name.into();
                 self.lexicon.insert(name.clone(), term);
-                PostingList {
+                Arc::new(PostingList {
                     term: name,
                     hits: Default::default(),
+                    tail_bounds: Default::default(),
                     frozen: None,
                     live: 0,
-                }
+                })
             });
+            let list = Arc::make_mut(list);
             if pending.is_none() {
                 list.hits.clear();
+                list.tail_bounds.take();
             } else {
                 list.live += new_hits;
             }

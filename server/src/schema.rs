@@ -1,3 +1,4 @@
+use memoryh::agent::MAX_MUTATIONS;
 use serde_json::{Map, Value, json};
 
 fn metadata_schema_properties() -> Map<String, Value> {
@@ -91,7 +92,7 @@ pub(crate) fn tool_definitions(engine: bool) -> Vec<Value> {
     recall_props["project"] = json!({"type":"string","description":"Project slug for project:<slug> context. Use namespace or tags for strict filtering."});
     recall_props["include_preferences"] = json!({"type":"boolean","default":true,"description":"Include recent preferences. False also omits preference-tagged query hits."});
     recall_props["max_chars"] = json!({"type":"integer","minimum":1,"maximum":32768,"default":4000,"description":"Total Unicode character budget for returned record bodies."});
-    vec![
+    let mut tools = vec![
         json!({
             "name": "memory_remember",
             "description": "Save one approved durable fact under a stable key. New keys reuse exact duplicates in the namespace. On similar_found nothing was written. Review candidates before confirming a distinct fact. Existing keys retain omitted metadata. Use memory_put for create-only.",
@@ -189,5 +190,52 @@ pub(crate) fn tool_definitions(engine: bool) -> Vec<Value> {
                 }
             }
         }),
-    ]
+        json!({
+            "name": "memory_list",
+            "description": "Page through active records in logical key order. Pass next_after as after until it is null. Each page uses its own snapshot.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "namespace": search_props["namespace"],
+                    "tags": search_props["tags"],
+                    "after": {"type":"string", "description":"Exclusive logical key cursor."},
+                    "limit": {"type":"integer", "minimum":1, "maximum":100, "default":50}
+                }
+            },
+            "annotations": {"readOnlyHint":true}
+        }),
+    ];
+    // Derive the three item shapes from the standalone tools. Avoid
+    // repeating their descriptions in every client's tool context.
+    let mut variants = Vec::new();
+    for tool in &tools {
+        let Some(op) = tool["name"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("memory_"))
+        else {
+            continue;
+        };
+        if !matches!(op, "put" | "replace" | "retract") {
+            continue;
+        }
+        let mut item = tool["inputSchema"].clone();
+        for field in item["properties"].as_object_mut().unwrap().values_mut() {
+            field.as_object_mut().unwrap().remove("description");
+        }
+        item["properties"]["op"] = json!({"type":"string", "const":op});
+        item["required"].as_array_mut().unwrap().push(json!("op"));
+        variants.push(item);
+    }
+    tools.push(json!({
+        "name": "memory_apply",
+        "description": "Commit approved raw puts, conditional replacements and retractions in order at one revision. A conflict rejects all writes. Use memory_remember for deduplication and request receipts.",
+        "inputSchema": {
+            "type":"object", "additionalProperties":false, "required":["mutations"],
+            "properties":{"mutations":{
+                "type":"array", "minItems":1, "maxItems":MAX_MUTATIONS,
+                "items":{"oneOf":variants}
+            }}
+        }
+    }));
+    tools
 }
