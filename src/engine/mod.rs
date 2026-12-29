@@ -33,7 +33,10 @@ pub use adapters::{
 };
 pub use config::ModelConfig;
 pub use delivery::DeliveryBlock;
-pub use distilled::{DistilledKind, DistilledMeta, FacetDomain};
+pub use distilled::{
+    DistilledKind, DistilledMeta, FacetDomain, GraphEdge, GraphNode, GraphPage, RelatedMemory,
+    RelationReason,
+};
 pub use encoder::DenseEncoder;
 pub use evidence::{Date, QueryContext, parse_question_date, session_date};
 pub use models::EngineModels;

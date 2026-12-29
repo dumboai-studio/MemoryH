@@ -213,7 +213,7 @@ impl PyMemoryEngine {
     #[new]
     #[pyo3(
         signature = (path, encoder, reranker, runtime, threads=4, **options),
-        text_signature = r#"(path, encoder, reranker, runtime, threads=4, *, callbacks=None, cache_bytes=None, segment_bytes=None, embedding_space=None, embedding_dimension=1024, rerank_family="yuanbao", rerank_concurrency=1, vector_storage="fp32")"#
+        text_signature = r#"(path, encoder, reranker, runtime, threads=4, *, callbacks=None, cache_bytes=None, segment_bytes=None, embedding_space=None, embedding_dimension=1024, rerank_family="yuanbao", rerank_concurrency=1, vector_storage="fp32", graph=None)"#
     )]
     fn new(
         py: Python<'_>,
@@ -233,6 +233,7 @@ impl PyMemoryEngine {
             rerank_family: &str = "yuanbao",
             rerank_concurrency: usize = 1,
             vector_storage: &str = "fp32",
+            graph: Option<bool> = None,
         );
         let storage = storage_options(cache_bytes, segment_bytes, vector_storage)?;
         if embedding_dimension == 0 {
@@ -307,9 +308,12 @@ impl PyMemoryEngine {
             if embedding.is_none() && (embedding_space.is_some() || explicit_dimension.is_some()) {
                 embedding = embedding_from_env(embedding_space.as_deref(), explicit_dimension)?;
             }
-            let models = EngineModels::load_with_adapters(
+            let mut models = EngineModels::load_with_adapters(
                 &encoder, &reranker, &runtime, threads, None, embedding, rerank,
             )?;
+            if let Some(enabled) = graph {
+                models = models.with_graph(enabled);
+            }
             let mut router = models.llm_router().clone();
             if let Some(adapter) = default {
                 router = router.with_default(adapter);
@@ -327,19 +331,27 @@ impl PyMemoryEngine {
     /// Open with the same model selection as the server. If config is omitted,
     /// use MEMORYH_CONFIG, ~/.memoryh/models.toml or the model directory variables.
     #[staticmethod]
-    #[pyo3(signature = (path, config=None, *, threads=4, cache_bytes=None, segment_bytes=None, vector_storage="fp32"))]
+    #[pyo3(signature = (path, config=None, **options),
+        text_signature = r#"(path, config=None, *, threads=4, cache_bytes=None, segment_bytes=None, vector_storage="fp32", graph=None)"#)]
     fn from_config(
         py: Python<'_>,
         path: PathBuf,
         config: Option<PathBuf>,
-        threads: usize,
-        cache_bytes: Option<usize>,
-        segment_bytes: Option<u64>,
-        vector_storage: &str,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        keyword_args!("from_config", options,
+            threads: usize = 4,
+            cache_bytes: Option<usize> = None,
+            segment_bytes: Option<u64> = None,
+            vector_storage: &str = "fp32",
+            graph: Option<bool> = None,
+        );
         let storage = storage_options(cache_bytes, segment_bytes, vector_storage)?;
         py.detach(move || {
-            let models = EngineModels::from_config(config.as_deref(), threads)?;
+            let mut models = EngineModels::from_config(config.as_deref(), threads)?;
+            if let Some(enabled) = graph {
+                models = models.with_graph(enabled);
+            }
             MemoryEngine::open(path, storage, models)
                 .and_then(MemoryService::from_engine)
                 .map(|service| Self(Some(service)))
@@ -389,6 +401,42 @@ impl PyMemoryEngine {
             .detach(|| service.list_memories(namespace, after, limit))
             .map_err(service_error)?;
         Ok(pythonize::pythonize(py, &result)?.unbind())
+    }
+
+    /// Beta. Browse the derived graph or expand one node, using the same scope as search.
+    /// Enable with graph=True at open or set MEMORYH_GRAPH=1 before loading models.
+    #[pyo3(signature = (node_id=None, *, after="", limit=100, **scope),
+        text_signature = r#"($self, node_id=None, *, after="", limit=100, question_date=None, namespace=None, tags=None, as_of_ms=None)"#)]
+    fn graph(
+        &self,
+        py: Python<'_>,
+        node_id: Option<&str>,
+        after: &str,
+        limit: usize,
+        scope: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (engine, context) = self.scoped_query("graph", scope)?;
+        let page = py
+            .detach(|| engine.graph(node_id, after, limit, &context))
+            .map_err(python_error)?;
+        Ok(pythonize::pythonize(py, &page)?.unbind())
+    }
+
+    /// Beta. Current originals related by a shared topic or entity, with supporting version IDs.
+    #[pyo3(signature = (memory_id, *, limit=10, **scope),
+        text_signature = "($self, memory_id, *, limit=10, question_date=None, namespace=None, tags=None, as_of_ms=None)")]
+    fn related(
+        &self,
+        py: Python<'_>,
+        memory_id: &str,
+        limit: usize,
+        scope: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (engine, context) = self.scoped_query("related", scope)?;
+        let records = py
+            .detach(|| engine.related(memory_id, limit, &context))
+            .map_err(python_error)?;
+        Ok(pythonize::pythonize(py, &records)?.unbind())
     }
 
     /// Rotate the active segment and compact all FP32 vectors into SQ8.

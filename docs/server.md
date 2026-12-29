@@ -177,6 +177,41 @@ error. The server and Node.js SDK can still open in store mode. Existing `Engine
 and Python `MemoryEngine(..., callbacks=...)` calls keep their original
 selection rules and do not read `models.toml`.
 
+### Browse the memory graph
+
+**Graph Beta** is a read-only, opt-in SDK feature. Use an engine with compatible models. The keyword Store, MCP and REST do not expose these queries. Rust and Python builds require the `engine` feature. [Build the Python engine](../README.md#2-python-memoryh) if your installation only exposes `Store`.
+
+Set `MEMORYH_GRAPH=1` before loading models, or opt in per engine as shown below. Only `1` opts in via the environment. An explicit boolean overrides it in either direction. Disabled queries return an error. Changing the setting requires reopening with new model settings.
+
+| SDK | Enable for one engine |
+| --- | --- |
+| Rust | Pass `models.with_graph(true)` to `MemoryEngine::open` |
+| Python | Pass `graph=True` to `MemoryEngine.from_config` or the callback constructor |
+| Node.js | Pass `{ mode: 'engine', graph: true }` to `MemoryH.open`. See the [Node example](../node/README.md#graph-beta) |
+
+The graph reuses the existing background distiller. Enabling the graph neither starts a separate model nor changes `MEMORYH_DERIVED_VIEWS`. Only opted-in engines with derived views maintain a reverse index in memory. It is rebuilt from the same summaries on reopen. Graph requests do not call a model, write records or expand search or recall candidates.
+
+Each root page lists topics and entities with one example each, plus originals without a visible group. Pass a returned node ID to expand it in either direction. A memory node also carries the original version ID in `memory_id`.
+
+```python
+from memoryh_store import MemoryEngine
+
+engine = MemoryEngine.from_config("memoryh-data", graph=True)
+try:
+    page = engine.graph(namespace="work", limit=20)
+    for node in page["nodes"]:
+        if node["kind"] == "memory":
+            print(engine.related(node["memory_id"], namespace="work", limit=5))
+        else:
+            print(engine.graph(node["id"], namespace="work", limit=20)["edges"])
+finally:
+    engine.close()
+```
+
+In Rust use `engine.graph(None, "", 20, &context)?`, `engine.graph(Some(node_id), "", 20, &context)?` and `engine.related(memory_id, 5, &context)?`. The same namespace, tags and time filters as search apply to **every** citation. Related originals rank by distinct shared topics and entities. Each reason includes the shared node ID and supporting original version IDs. Shared topics alone do not establish causation.
+
+Pass `next_after` as `after` with the same node and filters until it is absent. Limits range from 1 to 100 and exclude example nodes and the center of an expansion. Each page reports its own `revision` and `distilled_through_revision`. During catch-up, ungrouped records appear as standalone nodes. With `MEMORYH_DERIVED_VIEWS=0` only originals are available and `related` returns an empty list. Topic and entity links require summaries from the configured distiller.
+
 ## Connect both clients
 
 Give the same token to both clients. Send the header

@@ -13,6 +13,8 @@
 //! # Ok(()) }
 //! ```
 mod backend;
+#[cfg(feature = "engine")]
+mod graph;
 mod operations;
 mod retry;
 #[cfg(test)]
@@ -346,6 +348,13 @@ impl MemoryService {
         }))
     }
 
+    fn query_filter(&self, args: &Map<String, Value>) -> Result<MemoryFilter, ServiceError> {
+        Ok(MemoryFilter {
+            namespace: resolve_namespace(args, self.default_namespace.as_deref())?,
+            tags: opt_str_vec(args, "tags")?,
+        })
+    }
+
     fn search(
         &self,
         args: &Map<String, Value>,
@@ -353,15 +362,8 @@ impl MemoryService {
         tagged: crate::TaggedContext<'_>,
     ) -> Result<SearchHits, ServiceError> {
         let query = req_str(args, "query")?;
-        let namespace = resolve_namespace(args, self.default_namespace.as_deref())?;
-        let tags = opt_str_vec(args, "tags")?;
-        self.backend.search(
-            &query,
-            top_k,
-            &MemoryFilter { namespace, tags },
-            args,
-            tagged,
-        )
+        self.backend
+            .search(&query, top_k, &self.query_filter(args)?, args, tagged)
     }
 
     fn search_memory(&self, args: &Map<String, Value>) -> Result<Value, ServiceError> {

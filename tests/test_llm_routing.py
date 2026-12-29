@@ -102,9 +102,10 @@ class HostInferenceTest(unittest.TestCase):
 
         self.assertEqual(keywords(engine), dict(
             callbacks=None, cache_bytes=None, segment_bytes=None, embedding_space=None,
-            embedding_dimension=1024, rerank_family="yuanbao", rerank_concurrency=1, vector_storage="fp32",
+            embedding_dimension=1024, rerank_family="yuanbao", rerank_concurrency=1, vector_storage="fp32", graph=None,
         ))
         scope = dict(question_date=None, namespace=None, tags=None, as_of_ms=None)
+        self.assertIsNone(keywords(engine.from_config)["graph"])
         self.assertEqual(keywords(engine.search), scope)
         self.assertEqual(keywords(engine.search_blocks), dict(scope, hybrid=False))
         with tempfile.TemporaryDirectory() as tmp:
@@ -157,6 +158,79 @@ class HostInferenceTest(unittest.TestCase):
                 engine.close()
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 engine.recall("needle")
+
+    @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
+    def test_graph_beta_is_opt_in_per_engine_and_independent_of_recall(self):
+        import memoryh_store
+
+        if not hasattr(memoryh_store, "MemoryEngine"):
+            self.skipTest("requires the engine feature")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "MEMORYH_DERIVED_VIEWS": "0", "MEMORYH_QUERY_PLANNING": "0"
+        }, clear=True):
+            def opened(**options):
+                return memoryh_store.MemoryEngine(tmp, tmp, tmp, tmp, callbacks=self.needle_callbacks(),
+                                                  embedding_space="graph-v1", rerank_family="probability",
+                                                  **options)
+
+            engine = opened()
+            try:
+                saved = engine.remember("test", "needle")
+                os.environ["MEMORYH_GRAPH"] = "1"
+                with self.assertRaisesRegex(ValueError, "MEMORYH_GRAPH=1"):
+                    engine.graph()
+                with self.assertRaisesRegex(ValueError, "Graph Beta is disabled"):
+                    engine.related(saved["id"])
+                expected = engine.recall("needle")
+            finally:
+                engine.close()
+
+            for flag, options, enabled in [("1", {}, True), ("1", {"graph": False}, False),
+                                           ("0", {"graph": True}, True), ("0", {}, False)]:
+                os.environ["MEMORYH_GRAPH"] = flag
+                engine = opened(**options)
+                try:
+                    if enabled:
+                        self.assertEqual(engine.graph()["nodes"][0]["memory_id"], saved["id"])
+                        self.assertEqual(engine.related(saved["id"]), [])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "disabled"):
+                            engine.graph()
+                    self.assertEqual(engine.recall("needle"), expected)
+                    self.assertEqual(engine.history("test"), [(1, saved["id"])])
+                finally:
+                    engine.close()
+            self.assertFalse((Path(tmp) / ".memoryh-views-v2").exists())
+
+    @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
+    def test_graph_and_related_scope_and_standalone_leaves(self):
+        import memoryh_store
+
+        if not hasattr(memoryh_store, "MemoryEngine"):
+            self.skipTest("requires the engine feature")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "MEMORYH_DERIVED_VIEWS": "0"
+        }, clear=True):
+            engine = memoryh_store.MemoryEngine(tmp, tmp, tmp, tmp, callbacks=self.needle_callbacks(),
+                                                embedding_space="graph-v1", rerank_family="probability", graph=True)
+            try:
+                saved = engine.remember("release", "test both themes", namespace="work", standalone=True,
+                                        timestamp_ms=25, tags=["ui"])
+                self.assertEqual(engine.graph()["nodes"], [])
+                self.assertEqual(engine.graph(namespace="work", as_of_ms=24)["nodes"], [])
+                self.assertEqual(engine.graph(namespace="work", tags=["other"])["nodes"], [])
+                page = engine.graph(limit=1, namespace="work", tags=["ui"], as_of_ms=25)
+                self.assertEqual(page["nodes"], [dict(id="memory:" + saved["id"], kind="memory",
+                                 key="release", memory_id=saved["id"], body="test both themes")])
+                self.assertIsNone(page["next_after"])
+                self.assertEqual(engine.graph(page["nodes"][0]["id"], namespace="work"), page)
+                self.assertEqual(engine.related(memory_id=saved["id"], namespace="work"), [])
+                with self.assertRaises(TypeError):
+                    engine.graph(namespce="work")
+                with self.assertRaises(ValueError):
+                    engine.related("x", limit=0)
+            finally:
+                engine.close()
 
     @unittest.skipUnless(importlib.util.find_spec("memoryh_store"), "requires the Python extension")
     def test_only_earlier_writes_can_supply_a_missing_guard(self):

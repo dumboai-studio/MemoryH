@@ -230,6 +230,8 @@ Apple Silicon 可使用原生 MLX，与 Server [共用 `models.toml`](docs/serve
 
 [嵌入式 SDK](docs/server.md#use-the-same-models-in-an-sdk) 和 MCP 共用记忆写入与召回逻辑，无需启动 Server。Rust 启用 `agent` 或 `engine` 特性后可使用 `memoryh::agent::MemoryService`。Python 可直接调用 `MemoryEngine` 的 `remember`、`recall` 和 `list_memories`。
 
+**[记忆图谱 Beta](docs/architecture.md#浏览记忆图谱)** 默认关闭。Rust、Python 和 Node.js 的 Engine 可单独开启 `graph` 和 `related`，按主题或实体浏览原文、查看关联依据。普通搜索和召回保持原有行为。
+
 ```python
 import os
 from memoryh_store import MemoryEngine

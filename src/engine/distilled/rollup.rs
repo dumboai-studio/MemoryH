@@ -127,7 +127,7 @@ struct CardRow {
     origins: BTreeMap<String, String>,
 }
 
-fn topic(s: &str) -> String {
+pub(super) fn topic(s: &str) -> String {
     crate::retrieval::normalized_text(s.trim()).to_lowercase()
 }
 
@@ -150,6 +150,11 @@ fn update_bucket<K: Hash + Eq + Clone>(
 impl Snapshot {
     pub(super) fn index_facets(&mut self, s: &Summary, insert: bool) {
         let id = &s.record.memory.id;
+        if let Some(by_source) = &mut self.by_source {
+            for (_, source) in &s.meta.source_ids {
+                update_bucket(by_source, source.clone(), id, insert);
+            }
+        }
         for name in &s.meta.entities {
             update_bucket(&mut self.by_entity, topic(name), id, insert);
         }

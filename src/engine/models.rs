@@ -36,6 +36,7 @@ pub struct EngineModels {
     pub(super) recall: RecallOptions,
     pub(super) recompute: RecomputeOptions,
     derived_views: Option<bool>,
+    pub(super) graph: bool,
     pub(super) plan_queries: bool,
     pub(super) aspect_limit: usize,
     pub(super) yuanbao: bool,
@@ -78,6 +79,13 @@ impl EngineModels {
     /// Select background distillation per engine, overriding MEMORYH_DERIVED_VIEWS.
     pub fn with_derived_views(mut self, enabled: bool) -> Self {
         self.derived_views = Some(enabled);
+        self
+    }
+
+    /// Opt into the read-only graph Beta for engines opened with these models.
+    /// Overrides MEMORYH_GRAPH without enabling background distillation or changing recall.
+    pub fn with_graph(mut self, enabled: bool) -> Self {
+        self.graph = enabled;
         self
     }
 
@@ -270,6 +278,8 @@ impl EngineModels {
             recall: RecallOptions::default(),
             recompute: recompute_from_env()?,
             derived_views: None,
+            // Fail closed: an invalid Beta setting must not prevent ordinary use.
+            graph: std::env::var_os("MEMORYH_GRAPH").is_some_and(|v| v == "1"),
             plan_queries: enabled("MEMORYH_QUERY_PLANNING")?,
             aspect_limit: positive_setting(
                 "MEMORYH_ASPECT_CANDIDATES",

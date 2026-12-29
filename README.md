@@ -230,6 +230,8 @@ On Apple Silicon, you can use native MLX with the [same `models.toml` as the ser
 
 For agent workflows, the [embedded SDK](docs/server.md#use-the-same-models-in-an-sdk) provides the same `remember` and `recall` operations as MCP. Rust exposes `memoryh::agent::MemoryService` with the `agent` or `engine` feature. Python exposes `remember`, `recall` and `list_memories` on `MemoryEngine`. No server process is required.
 
+**[Graph Beta](docs/server.md#browse-the-memory-graph)** is off by default. Rust, Python and Node.js engines can opt in to `graph` and `related` for read-only browsing by topic or entity. This leaves search and recall unchanged.
+
 ```python
 import os
 from memoryh_store import MemoryEngine
